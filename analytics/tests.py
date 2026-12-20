@@ -86,7 +86,7 @@ class SuperAdminDashboardTests(APITestCase):
         self.assertEqual(len(d['orders']['unpaid']), 2)
         self.assertEqual(d['status_counts']['booked'], 1)
         self.assertEqual(d['status_counts']['delivery_failed'], 1)
-        self.assertEqual(len(d['status_choices']), 13)
+        self.assertEqual(len(d['status_choices']), 14)
 
         # Seller revenue also respects the payment filter.
         seller_row = next(s for s in d['sellers'] if s['id'] == self.seller.id)

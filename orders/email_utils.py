@@ -1,10 +1,58 @@
 import logging
 from django.conf import settings
+from django.utils.html import escape
 from django.template.loader import render_to_string
 from core.email import paced_send_mail
 from core.models import User
 
 logger = logging.getLogger(__name__)
+
+def _pickup_details_html(sub_order):
+    instructions = f"<br>{escape(sub_order.pickup_instructions)}" if sub_order.pickup_instructions else ""
+    contact = " - ".join(filter(None, (sub_order.pickup_contact_name, sub_order.pickup_contact_phone)))
+    contact_line = f"<br>Contact: <strong>{escape(contact)}</strong>" if contact else ""
+    map_line = (
+        f'<br><a href="{escape(sub_order.pickup_map_link)}">Open in Google Maps</a>'
+        if sub_order.pickup_map_link else ""
+    )
+    return f"{escape(sub_order.pickup_address)}{instructions}{contact_line}{map_line}"
+
+
+def _customer_pickup_html(order):
+    """Where to collect each self pick-up sub-order; empty when everything is delivered."""
+    blocks = "".join(
+        f"<p><strong>{sub_order.sub_order_number}</strong><br>{_pickup_details_html(sub_order)}</p>"
+        for sub_order in order.sub_orders.filter(fulfilment_method='pickup')
+    )
+    if not blocks:
+        return ""
+    return (
+        "<h3>Self Pick-up</h3><p><strong>Expected delivery: Self pick-up</strong><br>"
+        f"We will tell you when your order is ready to collect.</p>{blocks}"
+    )
+
+
+def send_ready_for_pickup_email(sub_order):
+    """Tell the buyer (account or guest) that a self pick-up sub-order is ready."""
+    order = sub_order.order
+    recipient_email = order.user.email if order.user else order.guest_email
+    if not recipient_email:
+        return
+    message = (
+        f"<h2>Your order is ready to collect</h2>"
+        f"<p>Order {sub_order.sub_order_number} is ready. Collect it from:</p>"
+        f"<p>{_pickup_details_html(sub_order)}</p>"
+    )
+    try:
+        paced_send_mail(
+            subject=f"Ready to collect: {sub_order.sub_order_number}",
+            message=message,
+            recipient_list=[recipient_email],
+            html_message=message,
+        )
+    except Exception as e:
+        logger.error("Error sending ready-for-pickup email for %s: %s", sub_order.sub_order_number, e)
+
 
 def send_order_confirmation_emails(order):
     """
@@ -60,6 +108,16 @@ def send_customer_email(order):
             </tr>
             """
         
+        coverage = order.pickup_coverage
+        all_pickup = coverage == 'all'
+        address_heading = "Your Details" if all_pickup else "Shipping Address"
+        shipping_line = "Shipping: Self pick-up<br>" if all_pickup else ""
+        next_step = (
+            "Your order is being prepared. We will tell you when it is ready to collect."
+            if all_pickup else
+            "Your order is being prepared by our sellers and will be dispatched soon."
+        )
+
         # Build email body
         message = f"""
         <html>
@@ -88,7 +146,7 @@ def send_customer_email(order):
                     </tbody>
                 </table>
                 
-                <h3>Shipping Address</h3>
+                <h3>{address_heading}</h3>
                 <p>
                     {order.shipping_address.get('full_name', 'N/A')}<br>
                     {order.shipping_address.get('address_line1', '')}<br>
@@ -96,15 +154,17 @@ def send_customer_email(order):
                     Phone: {order.shipping_address.get('phone', 'N/A')}<br>
                     Email: {order.shipping_address.get('email', 'N/A')}
                 </p>
+                {_customer_pickup_html(order)}
                 
                 <h3>Cost Breakdown</h3>
                 <p>
                     Subtotal: ₹{order.subtotal}<br>
                     GST: ₹{order.gst_total}<br>
+                    {shipping_line}
                     <strong>Total: ₹{order.total_amount}</strong>
                 </p>
                 
-                <p>Your order is being prepared by our sellers and will be dispatched soon. You can track your order status on our website.</p>
+                <p>{next_step} You can track your order status on our website.</p>
                 
                 <p>If you have any questions, please contact us at admin@junglyst.com</p>
                 
@@ -130,14 +190,17 @@ def send_guest_email(order):
 def send_admin_email(order, admin_emails):
     """Send order notification to super admins"""
     try:
-        subject = f"New Order Placed: {order.order_number}"
+        has_pickup = order.sub_orders.filter(fulfilment_method='pickup').exists()
+        pickup_tag = "[SELF PICK-UP] " if has_pickup else ""
+        subject = f"{pickup_tag}New Order Placed: {order.order_number}"
         
         # Build seller info
         sellers_info = ""
         for sub_order in order.sub_orders.select_related('seller').all():
             seller_name = getattr(getattr(sub_order.seller, 'seller_profile', None), 'store_name', None) or sub_order.seller.username
             item_count = sub_order.items.count()
-            sellers_info += f"<li>{seller_name}: {item_count} item(s) - ₹{sub_order.seller_total}</li>"
+            method = "<strong>SELF PICK-UP</strong>" if sub_order.is_pickup else "Delivery"
+            sellers_info += f"<li>{seller_name}: {item_count} item(s) - ₹{sub_order.seller_total} - {method}</li>"
         
         # Build email message
         message = f"""
@@ -188,7 +251,8 @@ def send_seller_emails(order):
                 if not seller.email:
                     continue
                 
-                subject = f"New Sub-Order Received: {sub_order.sub_order_number}"
+                pickup_tag = "[SELF PICK-UP] " if sub_order.is_pickup else ""
+                subject = f"{pickup_tag}New Sub-Order Received: {sub_order.sub_order_number}"
                 
                 # Build order items for this seller
                 items_html = ""
@@ -233,7 +297,7 @@ def send_seller_emails(order):
                             </tbody>
                         </table>
                         
-                        <h3>Delivery Address</h3>
+                        <h3>{'Buyer Details (self pick-up, do not ship)' if sub_order.is_pickup else 'Delivery Address'}</h3>
                         <p>
                             {order.shipping_address.get('full_name', 'N/A')}<br>
                             {order.shipping_address.get('address_line1', '')}<br>
@@ -248,7 +312,7 @@ def send_seller_emails(order):
                         </p>
                         
                         <p><strong>Dispatch Deadline:</strong> {sub_order.dispatch_deadline.strftime('%Y-%m-%d %H:%M')} IST</p>
-                        <p>Please confirm and prepare the order for shipment within 48 hours.</p>
+                        <p>Please confirm and prepare the order for {'collection by the buyer' if sub_order.is_pickup else 'shipment'} within 48 hours.</p>
                         
                         <p>Log in to your seller dashboard to manage this order.</p>
                     </body>

@@ -175,6 +175,10 @@ def create_shipment_task(self, order_id: str, seller_id: str, courier_id: str = 
         except SubOrder.DoesNotExist:
             logger.warning("SubOrder %s not found, proceeding without sub-order link", sub_order_id)
 
+    # Self pick-up orders are collected by the buyer; never book a courier for them.
+    if SubOrder.objects.filter(order=order, seller=seller, fulfilment_method='pickup').exists():
+        return f"Order {order_id} / seller {seller_id} is self pick-up; no shipment created"
+
     # Prevent duplicate booking
     if Shipment.objects.filter(order=order, seller=seller).exclude(status='pending').exists():
         return f"Shipment already created for order {order_id} / seller {seller_id}"

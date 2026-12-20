@@ -17,6 +17,22 @@ def send_order_confirmation_emails_task(order_id):
         raise
 
 
+def new_order_notification(sub_order, item_count):
+    """The seller's in-app alert for a paid sub-order; says so when the buyer will collect it."""
+    from notifications.models import AppNotification
+    items = f"{item_count} item{'s' if item_count != 1 else ''}"
+    kind = 'Self pick-up sub-order' if sub_order.is_pickup else 'Sub-order'
+    note = ' The buyer will collect it, do not ship.' if sub_order.is_pickup else ''
+    return AppNotification(
+        user=sub_order.seller,
+        title='New Self Pick-up Order!' if sub_order.is_pickup else 'New Order Received!',
+        message=(
+            f"{kind} {sub_order.sub_order_number} has been placed with {items}."
+            f"{note} Please confirm within 48 hours."
+        ),
+    )
+
+
 @shared_task(name='orders.tasks.create_order_notifications_task')
 def create_order_notifications_task(order_id):
     from orders.models import Order
@@ -39,15 +55,7 @@ def create_order_notifications_task(order_id):
         seller_notifs = []
         for sub in order.sub_orders.select_related('seller').all():
             item_count = sub.items.count()
-            seller_notifs.append(AppNotification(
-                user=sub.seller,
-                title="New Order Received!",
-                message=(
-                    f"Sub-order {sub.sub_order_number} has been placed with "
-                    f"{item_count} item{'s' if item_count != 1 else ''}. "
-                    f"Please confirm within 48 hours."
-                ),
-            ))
+            seller_notifs.append(new_order_notification(sub, item_count))
         if seller_notifs:
             AppNotification.objects.bulk_create(seller_notifs)
 

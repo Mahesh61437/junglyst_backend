@@ -10,6 +10,7 @@ from django.utils import timezone
 from orders.models import Order, OrderItem
 from core.models import User, Product
 from core.permissions import IsAdminUser
+from orders.serializers import _parse_shipping_address
 
 class AdminDashboardView(generics.GenericAPIView):
     permission_classes = (IsAdminUser,)
@@ -38,6 +39,16 @@ class AdminDashboardView(generics.GenericAPIView):
         }
         
         return Response(metrics)
+
+def _buyer_contact(order):
+    """Who to call about an order: the name and phone given at checkout, else the account's."""
+    address = _parse_shipping_address(order.shipping_address)
+    user = order.user
+    return {
+        'buyer_name': address.get('full_name') or (user.get_full_name() if user else ''),
+        'buyer_phone': address.get('phone') or (user.phone if user else order.guest_phone) or '',
+    }
+
 
 class SuperAdminDashboardView(generics.GenericAPIView):
     permission_classes = (IsAdminUser,)
@@ -147,6 +158,8 @@ class SuperAdminDashboardView(generics.GenericAPIView):
                 'total_amount': so.seller_total,
                 'status': so.status,
                 'status_label': status_labels.get(so.status, so.status),
+                'fulfilment_method': so.fulfilment_method,
+                **_buyer_contact(so.order),
                 'order_status': so.order.status,
                 'payment_status': so.order.payment_status,
                 'payment_status_label': payment_labels.get(so.order.payment_status, so.order.payment_status),

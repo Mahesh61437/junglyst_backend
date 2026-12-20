@@ -65,6 +65,7 @@ class SubOrderListSerializer(serializers.ModelSerializer):
             'id', 'sub_order_number', 'status', 'seller', 'seller_name',
             'subtotal', 'shipping_fee', 'discount_amount', 'seller_total',
             'awb_number', 'courier_name',
+            'fulfilment_method', 'pickup_address', 'pickup_instructions', 'pickup_contact_name', 'pickup_contact_phone', 'pickup_map_link',
             'created_at', 'items', 'shipment',
         )
 
@@ -114,6 +115,7 @@ class SubOrderSerializer(serializers.ModelSerializer):
             'packaging_photos',
             'actual_weight_grams', 'actual_length_cm', 'actual_breadth_cm', 'actual_height_cm',
             'awb_number', 'courier_name',
+            'fulfilment_method', 'pickup_address', 'pickup_instructions', 'pickup_contact_name', 'pickup_contact_phone', 'pickup_map_link',
             'created_at', 'updated_at',
             'items', 'shipment',
         )
@@ -199,6 +201,7 @@ class SellerSubOrderSerializer(serializers.ModelSerializer):
             'packaging_photos',
             'actual_weight_grams', 'actual_length_cm', 'actual_breadth_cm', 'actual_height_cm',
             'awb_number', 'courier_name', 'booking_failure_reason',
+            'fulfilment_method', 'pickup_address', 'pickup_instructions', 'pickup_contact_name', 'pickup_contact_phone', 'pickup_map_link',
             'created_at', 'updated_at',
             'items', 'shipment',
             'buyer_first_name', 'buyer_full_name', 'buyer_phone',
@@ -303,13 +306,15 @@ class OrderSuccessSerializer(BookingSummaryMixin, serializers.ModelSerializer):
     """
     total_quantity = serializers.SerializerMethodField()
     items = OrderItemListSerializer(many=True, read_only=True)
+    pickup_coverage = serializers.ReadOnlyField()
+    pickup_points = serializers.ReadOnlyField()
 
     class Meta:
         model = Order
         fields = (
             'id', 'order_number', 'order_type', 'total_quantity', 'total_amount', 'is_paid',
             'shipping_address', 'subtotal', 'shipping_fee', 'coupon_code', 'discount_amount', 'items',
-            'booking',
+            'booking', 'pickup_coverage', 'pickup_points',
         )
 
     def get_total_quantity(self, obj):
@@ -398,6 +403,12 @@ class OrderTrackingSerializer(serializers.ModelSerializer):
                 'status': so.status,
                 'seller_name': self._get_seller_name_cached(so),
                 'items': items_data,
+                'fulfilment_method': so.fulfilment_method,
+                'pickup_address': so.pickup_address,
+                'pickup_instructions': so.pickup_instructions,
+                'pickup_contact_name': so.pickup_contact_name,
+                'pickup_contact_phone': so.pickup_contact_phone,
+                'pickup_map_link': so.pickup_map_link,
                 'awb_number': so.awb_number,
                 'courier_name': so.courier_name,
                 'shipment': self._get_shipment_data_cached(so),

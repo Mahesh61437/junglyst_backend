@@ -29,7 +29,7 @@ class SubOrderInline(admin.TabularInline):
     can_delete = False
     raw_id_fields = ('seller',)
     fields = (
-        'sub_order_number', 'seller', 'status',
+        'sub_order_number', 'seller', 'status', 'fulfilment_method',
         'subtotal', 'shipping_fee', 'seller_total',
         'awb_number', 'courier_name',
     )
@@ -55,8 +55,8 @@ class OrderAdmin(admin.ModelAdmin):
 
 @admin.register(SubOrder)
 class SubOrderAdmin(admin.ModelAdmin):
-    list_display = ('sub_order_number', 'order', 'seller', 'status', 'seller_total', 'awb_number', 'created_at')
-    list_filter = ('status', 'is_deleted')
+    list_display = ('sub_order_number', 'order', 'seller', 'fulfilment_method', 'status', 'seller_total', 'awb_number', 'created_at')
+    list_filter = ('status', 'fulfilment_method', 'is_deleted')
     search_fields = ('sub_order_number', 'order__order_number', 'awb_number', 'seller__email')
     raw_id_fields = ('order', 'seller')
     readonly_fields = (
