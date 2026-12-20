@@ -46,7 +46,7 @@ def _sync_order_status(order_id):
 
     terminal      = {"cancelled", "booking_failed"}
     delivery_pipe = {"shipped", "in_transit", "out_for_delivery", "delivery_failed", "doa_raised"}
-    process_pipe  = {"booked", "packing", "confirmed", "placed"}
+    process_pipe  = {"booked", "packing", "confirmed", "placed", "ready_for_pickup"}
     status_set    = set(statuses)
 
     if status_set <= terminal:

@@ -16,6 +16,7 @@ from cart.models import Cart
 from cart.models import CartItem
 from orders.models import Order
 from orders.email_utils import send_order_confirmation_emails
+from orders.tasks import new_order_notification
 from orders.order_types import is_product_order
 from .models import Payment, PaymentGatewaySettings, PaymentGateway
 from .cashfree_utils import verify_webhook_signature
@@ -130,15 +131,7 @@ class CashfreeWebhookView(APIView):
                         sub.status = 'placed'
                         sub.save(update_fields=['status', 'updated_at'])
                     item_count = sub.items.count()
-                    seller_notifs.append(AppNotification(
-                        user=sub.seller,
-                        title="New Order Received!",
-                        message=(
-                            f"Sub-order {sub.sub_order_number} has been placed with "
-                            f"{item_count} item{'s' if item_count != 1 else ''}. "
-                            f"Please confirm within 48 hours."
-                        ),
-                    ))
+                    seller_notifs.append(new_order_notification(sub, item_count))
                 if seller_notifs:
                     AppNotification.objects.bulk_create(seller_notifs)
 

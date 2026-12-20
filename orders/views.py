@@ -20,6 +20,7 @@ from shipping.models import ShippingAddress
 from shipping.serializers import ShippingAddressSerializer
 from shipping.pincode_zones import classify_pincode, transit_days_for_zone
 from sellers.delivery import blocking_category, category_rule_map
+from sellers.pickup import pickup_points_for
 from shipping.regions import (
     REGION_LABELS, STATE_NAMES, pincode_matches_state, resolve_address_region, state_code_for,
 )
@@ -29,16 +30,17 @@ from payments.models import Payment
 from payments.cashfree_utils import create_cashfree_order, verify_cashfree_payment
 from payments.models import PaymentGatewaySettings, PaymentGateway
 from payments.razorpay_utils import create_razorpay_order, verify_razorpay_signature
-from .models import Order, OrderItem, SubOrder, SellerSettlement
+from .models import Order, OrderItem, SubOrder, SellerSettlement, FulfilmentMethod, SubOrderStatus
 from .order_types import booking_prefetch_related, booking_select_related
 from .serializers import (
     OrderSerializer, OrderListSerializer, OrderDetailSerializer,
     SellerOrderSerializer, SellerSubOrderSerializer,
     OrderSuccessSerializer, OrderTrackingSerializer)
-from .email_utils import send_order_confirmation_emails
+from .email_utils import send_order_confirmation_emails, send_ready_for_pickup_email
 from coupons.engine import evaluate_coupon, CouponError
 from coupons.models import FundedBy
 from .tasks import (
+    new_order_notification,
     send_order_confirmation_emails_task, create_order_notifications_task,
     clear_buyer_cart_task, clear_ordered_cart_items)
 
@@ -77,6 +79,12 @@ def _shipping_fee_for_seller(subtotal: float, config, region_fee=None) -> int:
     return config.fee_for(subtotal)
 
 
+def _bucket_shipping_fee(bucket) -> int:
+    if bucket['pickup_point']:
+        return 0
+    return _shipping_fee_for_seller(bucket['subtotal'], bucket['shipping_config'], bucket['region_fee'])
+
+
 def _finalize_order(order, payment=None, payment_data=None):
     if payment is not None:
         if payment_data:
@@ -100,15 +108,7 @@ def _finalize_order(order, payment=None, payment_data=None):
         seller_notifs = []
         for sub in order.sub_orders.select_related('seller').all():
             item_count = sub.items.count()
-            seller_notifs.append(AppNotification(
-                user=sub.seller,
-                title="New Order Received!",
-                message=(
-                    f"Sub-order {sub.sub_order_number} has been placed with "
-                    f"{item_count} item{'s' if item_count != 1 else ''}. "
-                    f"Please confirm within 48 hours."
-                ),
-            ))
+            seller_notifs.append(new_order_notification(sub, item_count))
         if seller_notifs:
             AppNotification.objects.bulk_create(seller_notifs)
 
@@ -270,6 +270,10 @@ class CheckoutView(generics.GenericAPIView):
             elif item.variant.item_category == 'light':
                 seller_buckets[sid]['has_light'] = True
 
+        pickup_seller_ids = request.data.get('pickup_seller_ids') or []
+        if not isinstance(pickup_seller_ids, list):
+            return Response({"error": "pickup_seller_ids must be a list"}, status=400)
+
         # SHIP-003: max 3 sellers
         if len(seller_buckets) > 3:
             return Response({"error": "Cart supports up to 3 sellers. Please remove items."}, status=400)
@@ -377,6 +381,17 @@ class CheckoutView(generics.GenericAPIView):
             bucket['shipping_category'] = cat
             bucket['shipping_config'] = shipping_config_map.get((sid, cat))
 
+        # Self pick-up is re-checked against the address and the admin settings;
+        # the client only says which sellers the buyer wants to collect from.
+        pickup_seller_ids = {str(sid) for sid in pickup_seller_ids} & set(seller_buckets)
+        pickup_points = pickup_points_for(seller_buckets.keys(), effective_pincode) if pickup_seller_ids else {}
+        if pickup_seller_ids - set(pickup_points):
+            return Response({
+                "error": "Self pick-up is no longer available for part of your order. Please review your delivery options."
+            }, status=400)
+        for sid, bucket in seller_buckets.items():
+            bucket['pickup_point'] = pickup_points[sid] if sid in pickup_seller_ids else None
+
         # Totals
         subtotal = sum(float(item.variant.price) * item.quantity for item in cart_items)
         discount_total = float(coupon_result.discount_amount) if coupon_result else 0.0
@@ -392,7 +407,7 @@ class CheckoutView(generics.GenericAPIView):
         # Slabs are read off the pre-discount subtotal so a coupon can't also
         # bump a seller into a pricier shipping tier.
         total_shipping = sum(
-            _shipping_fee_for_seller(b['subtotal'], b['shipping_config'], b['region_fee'])
+            _bucket_shipping_fee(b)
             for b in seller_buckets.values()
         )
         total_amount = subtotal - discount_total + total_shipping
@@ -423,16 +438,23 @@ class CheckoutView(generics.GenericAPIView):
         dispatch_deadline = now + timedelta(hours=48)
 
         for idx, (sid, bucket) in enumerate(seller_buckets.items()):
-            seller_shipping = _shipping_fee_for_seller(
-                bucket['subtotal'], bucket['shipping_config'], bucket['region_fee'],
-            )
+            seller_shipping = _bucket_shipping_fee(bucket)
+            pickup_point = bucket['pickup_point']
             promised_ship = bucket.get('next_shipping_date')
-            promised_min = (promised_ship + timedelta(days=min_transit)) if promised_ship else None
-            promised_max = (promised_ship + timedelta(days=max_transit)) if promised_ship else None
+            # A collected order is ready on the dispatch date; there is no transit.
+            transit_min, transit_max = (0, 0) if pickup_point else (min_transit, max_transit)
+            promised_min = (promised_ship + timedelta(days=transit_min)) if promised_ship else None
+            promised_max = (promised_ship + timedelta(days=transit_max)) if promised_ship else None
             sub_order = SubOrder.objects.create(
                 order=order,
                 sub_order_number=_sub_order_number(order_number, idx),
                 seller=bucket['seller'],
+                fulfilment_method=FulfilmentMethod.PICKUP if pickup_point else FulfilmentMethod.DELIVERY,
+                pickup_address=pickup_point.address if pickup_point else '',
+                pickup_instructions=pickup_point.instructions if pickup_point else '',
+                pickup_contact_name=pickup_point.contact_name if pickup_point else '',
+                pickup_contact_phone=pickup_point.contact_phone if pickup_point else '',
+                pickup_map_link=pickup_point.map_link if pickup_point else '',
                 subtotal=bucket['subtotal'],
                 shipping_fee=seller_shipping,
                 discount_amount=bucket['discount'],
@@ -1074,6 +1096,25 @@ class SellerSubOrderDetailView(APIView):
         return Response(SellerSubOrderSerializer(sub_order, context={'request': request}).data)
 
 
+PICKUP_HAS_NO_COURIER = 'This order is for self pick-up, so no courier is involved.'
+
+
+def _confirm_pickup_sub_order(sub_order, request):
+    """Accept a self pick-up sub-order: no package measurements, no courier booking."""
+    sub_order.status = SubOrderStatus.CONFIRMED
+    sub_order.confirmed_at = timezone.now()
+    sub_order.dispatch_deadline = sub_order.confirmed_at + timedelta(hours=48)
+    sub_order.save(update_fields=['status', 'confirmed_at', 'dispatch_deadline', 'updated_at'])
+
+    if sub_order.order.user:
+        AppNotification.objects.create(
+            user=sub_order.order.user,
+            title='Order Confirmed!',
+            message=f'Your order {sub_order.sub_order_number} is confirmed. We will tell you when it is ready to collect.',
+        )
+    return Response(SellerSubOrderSerializer(sub_order, context={'request': request}).data)
+
+
 class ConfirmSubOrderView(APIView):
     """
     Seller confirms a sub-order — collects approximate package weight + dimensions
@@ -1095,6 +1136,9 @@ class ConfirmSubOrderView(APIView):
 
         if sub_order.status != 'placed':
             return Response({'error': f'Cannot confirm: current status is {sub_order.status}'}, status=status.HTTP_400_BAD_REQUEST)
+
+        if sub_order.is_pickup:
+            return _confirm_pickup_sub_order(sub_order, request)
 
         weight = request.data.get('actual_weight_grams') or request.data.get('weight_grams')
         length = request.data.get('actual_length_cm') or request.data.get('length_cm')
@@ -1181,6 +1225,9 @@ class UploadPackagingPhotoView(APIView):
         except SubOrder.DoesNotExist:
             return Response({'error': 'Sub-order not found'}, status=status.HTTP_404_NOT_FOUND)
 
+        if sub_order.is_pickup:
+            return Response({'error': PICKUP_HAS_NO_COURIER}, status=status.HTTP_400_BAD_REQUEST)
+
         photo_url = request.data.get('photo_url')
         if not photo_url:
             return Response({'error': 'photo_url required'}, status=status.HTTP_400_BAD_REQUEST)
@@ -1204,6 +1251,9 @@ class UpdateShipmentDetailsView(APIView):
             sub_order = SubOrder.objects.get(id=pk, seller=request.user)
         except SubOrder.DoesNotExist:
             return Response({'error': 'Sub-order not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if sub_order.is_pickup:
+            return Response({'error': PICKUP_HAS_NO_COURIER}, status=status.HTTP_400_BAD_REQUEST)
 
         if sub_order.status in ('shipped', 'in_transit', 'out_for_delivery', 'delivered', 'cancelled'):
             return Response({'error': 'Cannot update shipment details after dispatch.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -1262,6 +1312,9 @@ class SubOrderShipView(APIView):
             sub_order = SubOrder.objects.get(id=pk, seller=request.user)
         except SubOrder.DoesNotExist:
             return Response({'error': 'Sub-order not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if sub_order.is_pickup:
+            return Response({'error': PICKUP_HAS_NO_COURIER}, status=status.HTTP_400_BAD_REQUEST)
 
         manual_awb = (request.data.get('awb_number') or '').strip()
         manual_courier = (request.data.get('courier_name') or '').strip()
@@ -1424,6 +1477,11 @@ class ShipNowView(APIView):
         except Order.DoesNotExist:
             return Response({'error': 'Order not found'}, status=status.HTTP_404_NOT_FOUND)
 
+        if SubOrder.objects.filter(
+            order=order, seller=request.user, fulfilment_method=FulfilmentMethod.PICKUP,
+        ).exists():
+            return Response({'error': PICKUP_HAS_NO_COURIER}, status=status.HTTP_400_BAD_REQUEST)
+
         # Update order status to processing
         if order.status not in ('shipped', 'delivered', 'cancelled'):
             Order.objects.filter(id=order_id).update(status='processing')
@@ -1465,6 +1523,17 @@ _SELLER_MSGS = {
     'cancelled':        ('Sub-order cancelled',                'Sub-order {sub} has been cancelled.'),
 }
 
+_PICKUP_BUYER_MSGS = {
+    'ready_for_pickup': ('Ready to collect!', 'Sub-order {sub} is ready. Collect it from: {address}'),
+    'delivered':        ('Collected!',        'Sub-order {sub} has been collected. We hope you love your specimens!'),
+}
+_PICKUP_TRANSITIONS = {
+    'placed':           {'confirmed', 'cancelled'},
+    'confirmed':        {'ready_for_pickup', 'cancelled'},
+    'ready_for_pickup': {'delivered', 'cancelled'},
+    'delivered':        {'doa_raised'},
+}
+
 # Allowed status transitions (current → allowed next states)
 _VALID_TRANSITIONS = {
     'placed':           {'confirmed', 'cancelled'},
@@ -1504,7 +1573,8 @@ class UpdateSubOrderStatusView(APIView):
         if not new_status:
             return Response({'error': 'status is required'}, status=status.HTTP_400_BAD_REQUEST)
 
-        allowed = _VALID_TRANSITIONS.get(sub_order.status, set())
+        transitions = _PICKUP_TRANSITIONS if sub_order.is_pickup else _VALID_TRANSITIONS
+        allowed = transitions.get(sub_order.status, set())
         if new_status not in allowed:
             return Response(
                 {'error': f"Cannot transition from '{sub_order.status}' to '{new_status}'. Allowed: {sorted(allowed) or 'none'}"},
@@ -1534,9 +1604,10 @@ class UpdateSubOrderStatusView(APIView):
         # Notify buyer
         buyer = sub_order.order.user
         guest_email = sub_order.order.guest_email
-        if new_status in _BUYER_MSGS:
-            title, msg_tpl = _BUYER_MSGS[new_status]
-            msg = msg_tpl.format(sub=sub_order.sub_order_number, awb=awb)
+        buyer_msgs = {**_BUYER_MSGS, **_PICKUP_BUYER_MSGS} if sub_order.is_pickup else _BUYER_MSGS
+        if new_status in buyer_msgs:
+            title, msg_tpl = buyer_msgs[new_status]
+            msg = msg_tpl.format(sub=sub_order.sub_order_number, awb=awb, address=sub_order.pickup_address)
             if buyer:
                 notifs.append(AppNotification(user=buyer, title=title, message=msg))
             # TODO: send email to guest_email if no buyer account
@@ -1549,6 +1620,9 @@ class UpdateSubOrderStatusView(APIView):
 
         if notifs:
             AppNotification.objects.bulk_create(notifs)
+
+        if new_status == SubOrderStatus.READY_FOR_PICKUP:
+            send_ready_for_pickup_email(sub_order)
 
         return Response(SellerSubOrderSerializer(sub_order, context={'request': request}).data)
 
@@ -1618,6 +1692,7 @@ class SettlementListView(APIView):
                 'amount': str(s.amount),
                 'created_at': s.created_at.isoformat(),
                 'sub_order_status': s.sub_order.status,
+                'fulfilment_method': s.sub_order.fulfilment_method,
             })
             sellers[sid]['weeks'][week_key]['week_total'] += float(s.amount)
             sellers[sid]['total_pending'] += float(s.amount)
@@ -1732,6 +1807,9 @@ class AdminSubOrderStatusView(APIView):
         all_statuses = [s[0] for s in SubOrder._meta.get_field('status').choices]
         if not new_status or new_status not in all_statuses:
             return Response({'error': f"Invalid status. Choose from: {all_statuses}"}, status=400)
+
+        if new_status == SubOrderStatus.READY_FOR_PICKUP and not sub_order.is_pickup:
+            return Response({'error': 'Only self pick-up orders can be ready for pick-up.'}, status=400)
 
         old_status = sub_order.status
         sub_order.status = new_status

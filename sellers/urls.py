@@ -1,4 +1,7 @@
 from django.urls import path
+from .pickup_views import (
+    AdminSellerPickupDetailView, AdminSellerPickupListView, PickupOptionsView, PickupSettingsView,
+)
 from .views import (
     GrowerDashboardView, SellerStoreView, SellerProfileListView,
     CheckSellerApprovalView, CheckEmailAllowedView, AllowedSellerListCreateView, AllowedSellerDestroyView,
@@ -19,6 +22,10 @@ urlpatterns = [
     path('profiles/', SellerProfileListView.as_view(), name='seller_profiles_list'),
 
     path('bank-details/', BankDetailsView.as_view(), name='bank_details'),
+    path('self-pickup/options/', PickupOptionsView.as_view(), name='self_pickup_options'),
+    path('self-pickup/settings/', PickupSettingsView.as_view(), name='self_pickup_settings'),
+    path('self-pickup/sellers/', AdminSellerPickupListView.as_view(), name='self_pickup_sellers'),
+    path('self-pickup/sellers/<int:pk>/', AdminSellerPickupDetailView.as_view(), name='self_pickup_seller'),
     path('pickup-address/', SellerPickupAddressView.as_view(), name='seller_pickup_address'),
     path('pickup-address/register/', SellerPickupAddressView.as_view(), name='seller_pickup_register'),
     path('pickup-address/otp/', SellerPickupOTPView.as_view(), name='seller_pickup_otp'),
