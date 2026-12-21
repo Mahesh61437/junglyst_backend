@@ -11,6 +11,8 @@ from .models import SellerPickupPoint
 
 CONFIG_NAME = 'self_pickup'
 DEFAULT_PINCODE_PREFIXES = ('560',)  # Bengaluru city
+# The first three digits of an Indian PIN code identify the city or district.
+SAME_AREA_DIGITS = 3
 
 
 def get_pickup_settings() -> dict:
@@ -40,10 +42,14 @@ def is_pickup_pincode(pincode, pickup_settings=None) -> bool:
 
 
 def pickup_points_for(seller_user_ids, pincode) -> dict:
-    """{seller_user_id: SellerPickupPoint} a buyer at `pincode` may collect from."""
+    """{seller_user_id: SellerPickupPoint} a buyer at `pincode` may collect from.
+
+    Only sellers whose pick-up point is in the buyer's own area qualify.
+    """
     if not is_pickup_pincode(pincode):
         return {}
     points = SellerPickupPoint.objects.filter(
         is_enabled=True, seller__user_id__in=seller_user_ids,
+        pincode__startswith=str(pincode).strip()[:SAME_AREA_DIGITS],
     ).select_related('seller')
     return {str(point.seller.user_id): point for point in points}

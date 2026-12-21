@@ -381,6 +381,7 @@ class SellerPickupPoint(models.Model):
     seller = models.OneToOneField(SellerProfile, on_delete=models.CASCADE, related_name='self_pickup')
     is_enabled = models.BooleanField(default=False)
     address = models.CharField(max_length=500, blank=True, help_text='Shown to buyers who choose self pick-up')
+    pincode = models.CharField(max_length=6, blank=True, default='', db_default='')
     instructions = models.CharField(max_length=500, blank=True, help_text='Timings and landmarks')
     contact_name = models.CharField(max_length=100, blank=True, default='', db_default='')
     contact_phone = models.CharField(max_length=20, blank=True, default='', db_default='')
