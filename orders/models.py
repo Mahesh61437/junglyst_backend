@@ -65,6 +65,27 @@ class Order(SoftDeleteModel):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    @property
+    def pickup_points(self):
+        """Where, and whom to call, for each sub-order the buyer collects."""
+        fields = (
+            'sub_order_number', 'status', 'fulfilment_method', 'pickup_address',
+            'pickup_instructions', 'pickup_contact_name', 'pickup_contact_phone',
+            'pickup_map_link',
+        )
+        return [
+            {field: getattr(sub_order, field) for field in fields}
+            for sub_order in self.sub_orders.all() if sub_order.is_pickup
+        ]
+
+    @property
+    def pickup_coverage(self):
+        """How much of the order the buyer collects themselves: 'none', 'some' or 'all'."""
+        methods = {sub_order.fulfilment_method for sub_order in self.sub_orders.all()}
+        if FulfilmentMethod.PICKUP not in methods:
+            return 'none'
+        return 'all' if methods == {FulfilmentMethod.PICKUP} else 'some'
+
     def __str__(self):
         return f"Order {self.order_number}"
 
@@ -73,6 +94,7 @@ class SubOrderStatus(models.TextChoices):
     PLACED = 'placed', _('Placed')
     CONFIRMED = 'confirmed', _('Confirmed')
     PACKING = 'packing', _('Packing')
+    READY_FOR_PICKUP = 'ready_for_pickup', _('Ready for Pick-up')  # self pick-up only
     BOOKED = 'booked', _('Courier Booked')          # AWB assigned, awaiting courier pickup
     BOOKING_FAILED = 'booking_failed', _('Booking Failed')  # Auto-booking exhausted retries
     SHIPPED = 'shipped', _('Shipped')               # Courier picked up the package
@@ -84,6 +106,11 @@ class SubOrderStatus(models.TextChoices):
     CANCELLED = 'cancelled', _('Cancelled')
 
 
+class FulfilmentMethod(models.TextChoices):
+    DELIVERY = 'delivery', _('Delivery')
+    PICKUP = 'pickup', _('Self pick-up')
+
+
 class SubOrder(SoftDeleteModel):
     """One sub-order per seller within a master Order (SHIP-003)."""
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -92,6 +119,18 @@ class SubOrder(SoftDeleteModel):
     seller = models.ForeignKey(User, on_delete=models.CASCADE, related_name='sub_orders')
 
     status = models.CharField(max_length=30, choices=SubOrderStatus.choices, default=SubOrderStatus.PENDING)
+
+    # DB defaults so code that predates these columns can still INSERT sub-orders.
+    fulfilment_method = models.CharField(
+        max_length=10, choices=FulfilmentMethod.choices,
+        default=FulfilmentMethod.DELIVERY, db_default=FulfilmentMethod.DELIVERY,
+    )
+    # Snapshot of the pick-up point the buyer was shown; blank for deliveries.
+    pickup_address = models.CharField(max_length=500, blank=True, default='', db_default='')
+    pickup_instructions = models.CharField(max_length=500, blank=True, default='', db_default='')
+    pickup_contact_name = models.CharField(max_length=100, blank=True, default='', db_default='')
+    pickup_contact_phone = models.CharField(max_length=20, blank=True, default='', db_default='')
+    pickup_map_link = models.URLField(max_length=500, blank=True, default='', db_default='')
 
     subtotal = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     shipping_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0)
@@ -132,6 +171,10 @@ class SubOrder(SoftDeleteModel):
 
     def __str__(self):
         return self.sub_order_number
+
+    @property
+    def is_pickup(self) -> bool:
+        return self.fulfilment_method == FulfilmentMethod.PICKUP
 
 
 class OrderItem(SoftDeleteModel):

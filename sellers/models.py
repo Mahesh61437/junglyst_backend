@@ -371,3 +371,21 @@ class AllowedSeller(models.Model):
 
     def __str__(self):
         return self.email or self.phone
+
+
+class SellerPickupPoint(models.Model):
+    """
+    Where buyers collect a seller's orders themselves. Managed by super admins
+    only, so it lives apart from the seller-editable SellerProfile.
+    """
+    seller = models.OneToOneField(SellerProfile, on_delete=models.CASCADE, related_name='self_pickup')
+    is_enabled = models.BooleanField(default=False)
+    address = models.CharField(max_length=500, blank=True, help_text='Shown to buyers who choose self pick-up')
+    instructions = models.CharField(max_length=500, blank=True, help_text='Timings and landmarks')
+    contact_name = models.CharField(max_length=100, blank=True, default='', db_default='')
+    contact_phone = models.CharField(max_length=20, blank=True, default='', db_default='')
+    map_link = models.URLField(max_length=500, blank=True, default='', db_default='')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Self pick-up: {self.seller.store_name}"
