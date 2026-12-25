@@ -65,6 +65,36 @@ class ComputeDiffTests(SyncTestBase):
         session = StockSyncSession.objects.get(key=result["session_key"])
         self.assertIn(str(variant.id), session.price_changes)
 
+    def test_archived_product_gets_no_price_diff(self):
+        archived = self._variant("PK1", base=Decimal("100"))
+        Product.objects.filter(pk=archived.product_id).update(is_active=False, is_draft=False)
+        result = sync_utils.compute_diff([_petkadai_item("PK1", price=120, stock=2)], "petkadai",
+                                         self.seller.email, None, Decimal("15"), None)
+        self.assertEqual(result["price_changes"], [])
+        self.assertEqual(result["not_found"], 0)  # still matched, so not offered as a new import
+        self.assertEqual(StockSyncSession.objects.get(key=result["session_key"]).price_changes, {})
+
+    def test_archived_product_stock_stays_at_zero(self):
+        # restocked by an earlier sync, already zero, and listed without a count
+        restocked, empty, uncounted = (self._variant("PK1", stock=7), self._variant("PK2", stock=0),
+                                       self._variant("PK3", stock=4))
+        Product.objects.filter(pk__in=[v.product_id for v in (restocked, empty, uncounted)]).update(
+            is_active=False, is_draft=False)
+        result = sync_utils.compute_diff(
+            [_petkadai_item("PK1", stock=9), _petkadai_item("PK2", stock=9), _petkadai_item("PK3")],
+            "petkadai", self.seller.email, None, None, None)
+        for variant in (restocked, empty, uncounted):
+            variant.refresh_from_db()
+            self.assertEqual(variant.stock, 0, variant.sku)
+        self.assertEqual((result["stock_updated"], result["stock_unchanged"]), (2, 1))
+
+    def test_draft_product_still_gets_a_price_diff(self):
+        draft = self._variant("PK1", base=Decimal("100"))
+        Product.objects.filter(pk=draft.product_id).update(is_active=False, is_draft=True)
+        result = sync_utils.compute_diff([_petkadai_item("PK1", price=120, stock=2)], "petkadai",
+                                         self.seller.email, None, None, None)
+        self.assertEqual([change["id"] for change in result["price_changes"]], [str(draft.id)])
+
     def test_unknown_sku_becomes_import_candidate(self):
         result = sync_utils.compute_diff([_petkadai_item("NEW1", stock=4)], "petkadai",
                                          self.seller.email, None, None, None)

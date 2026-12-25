@@ -577,7 +577,9 @@ def compute_diff(
             continue
 
         # ── Stock: apply immediately ───────────────────────────────────────────
-        new_stock = parsed['new_stock']
+        # Archiving zeroes stock, so the supplier's count must not bring it back.
+        is_archived = not variant.product.is_active and not variant.product.is_draft
+        new_stock = 0 if is_archived else parsed['new_stock']
         if new_stock is None:
             # IN_STOCK but count unknown — leave DB value as-is
             stock_unchanged += 1
@@ -589,6 +591,10 @@ def compute_diff(
             stock_unchanged += 1
 
         # ── Price: queue for admin approval ───────────────────────────────────
+        # Archived products aren't on sale, so there is no price for the admin to review.
+        if is_archived:
+            continue
+
         new_base = parsed['new_base']
         s_rate = (
             seller_commission
