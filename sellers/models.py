@@ -1,9 +1,11 @@
 from datetime import date, datetime, time, timedelta
+from django.core.exceptions import ValidationError
+from django.core.validators import MaxValueValidator
 from django.db import models
 from django.utils import timezone
 from core.models import User, Category
 from django.utils.text import slugify
-from shipping.regions import REGION_SOUTH, REGION_NORTH, REGION_NORTH_EAST, STATE_NAMES
+from shipping.regions import REGION_SOUTH, REGION_NORTH, REGION_NORTH_EAST, REGION_LABELS, STATE_NAMES
 
 # Region code → SellerProfile field, kept in one place for filters and serializers
 REGION_SHIPS_FIELDS = {
@@ -11,11 +13,9 @@ REGION_SHIPS_FIELDS = {
     REGION_NORTH: 'ships_to_north',
     REGION_NORTH_EAST: 'ships_to_north_east',
 }
-REGION_FEE_FIELDS = {
-    REGION_SOUTH: 'delivery_fee_south',
-    REGION_NORTH: 'delivery_fee_north',
-    REGION_NORTH_EAST: 'delivery_fee_north_east',
-}
+
+# Highest delivery fee (₹) a seller can charge
+MAX_DELIVERY_FEE = 5000
 
 WEEKDAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 
@@ -111,12 +111,10 @@ class SellerProfile(models.Model):
     ships_to_north = models.BooleanField(default=True, help_text='Ships to North India (all except South and North East)')
     ships_to_north_east = models.BooleanField(default=True, help_text='Ships to North East India')
 
-    # Optional flat delivery fee per region. When blank, the seller's slab-based
-    # SellerShippingConfig fee applies instead.
+    # Replaced by SellerShippingRate. Kept, unused, as a record of the old prices.
     delivery_fee_south = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
     delivery_fee_north = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
     delivery_fee_north_east = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
-
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -130,11 +128,6 @@ class SellerProfile(models.Model):
     @property
     def service_regions(self) -> list:
         return [region for region, field in REGION_SHIPS_FIELDS.items() if getattr(self, field)]
-
-    def delivery_fee_for(self, region):
-        """Flat delivery fee configured for the region, or None to fall back to slabs."""
-        field = REGION_FEE_FIELDS.get(region)
-        return getattr(self, field) if field else None
 
     @property
     def excluded_state_codes(self) -> list:
@@ -242,6 +235,68 @@ class SellerExcludedState(models.Model):
 
     def __str__(self):
         return f'{self.seller.store_name} ✕ {STATE_NAMES.get(self.state_code, self.state_code)}'
+
+
+class SellerShippingRate(models.Model):
+    """
+    What one seller charges to deliver one kind of item to one area: either a
+    fixed `fee`, or a price by order value (the tier fields; free from tier2_max).
+    `area` is 'all', a region code or a state code; the narrowest one wins
+    (see sellers.rates).
+    """
+    AREA_CHOICES = [
+        ('all', 'All India'), *REGION_LABELS.items(),
+        *sorted(STATE_NAMES.items(), key=lambda item: item[1]),
+    ]
+    ITEM_CLASS_CHOICES = [('light', 'Light items'), ('heavy', 'Heavy items')]
+
+    seller = models.ForeignKey(SellerProfile, on_delete=models.CASCADE, related_name='shipping_rates')
+    area = models.CharField(max_length=10, choices=AREA_CHOICES, default='all')
+    item_class = models.CharField(max_length=5, choices=ITEM_CLASS_CHOICES)
+    fee = models.PositiveIntegerField(
+        null=True, blank=True, validators=[MaxValueValidator(MAX_DELIVERY_FEE)],
+        help_text='Fixed price in rupees. Leave blank to price by order value.',
+    )
+    tier1_max = models.PositiveIntegerField(null=True, blank=True, help_text='Orders below this value…')
+    tier1_fee = models.PositiveIntegerField(
+        null=True, blank=True, validators=[MaxValueValidator(MAX_DELIVERY_FEE)], help_text='…pay this.',
+    )
+    tier2_max = models.PositiveIntegerField(
+        null=True, blank=True, help_text='Orders below this value (free at or above it)…',
+    )
+    tier2_fee = models.PositiveIntegerField(
+        null=True, blank=True, validators=[MaxValueValidator(MAX_DELIVERY_FEE)], help_text='…pay this.',
+    )
+    show_nudge_products = models.BooleanField(default=True)
+
+    class Meta:
+        unique_together = ('seller', 'area', 'item_class')
+        verbose_name = 'Shipping Price'
+        verbose_name_plural = 'Shipping Prices'
+
+    TIER_FIELDS = ('tier1_max', 'tier1_fee', 'tier2_max', 'tier2_fee')
+
+    def clean(self):
+        super().clean()
+        tiers = [getattr(self, field) for field in self.TIER_FIELDS]
+        if self.fee is not None:
+            if any(value is not None for value in tiers):
+                raise ValidationError('Give either a fixed price or order values, not both.')
+        elif any(value is None for value in tiers):
+            raise ValidationError('Give a fixed price, or both order values and both prices.')
+        elif self.tier2_max <= self.tier1_max:
+            raise ValidationError('The second order value must be higher than the first.')
+
+    def as_rule(self) -> dict:
+        if self.fee is not None:
+            return {'fee': self.fee}
+        return {
+            **{field: getattr(self, field) for field in self.TIER_FIELDS},
+            'show_nudge_products': self.show_nudge_products,
+        }
+
+    def __str__(self):
+        return f'{self.seller.store_name} / {self.get_area_display()} / {self.item_class}'
 
 
 class SellerCategoryRegion(models.Model):
@@ -381,6 +436,7 @@ class SellerPickupPoint(models.Model):
     seller = models.OneToOneField(SellerProfile, on_delete=models.CASCADE, related_name='self_pickup')
     is_enabled = models.BooleanField(default=False)
     address = models.CharField(max_length=500, blank=True, help_text='Shown to buyers who choose self pick-up')
+    pincode = models.CharField(max_length=6, blank=True, default='', db_default='')
     instructions = models.CharField(max_length=500, blank=True, help_text='Timings and landmarks')
     contact_name = models.CharField(max_length=100, blank=True, default='', db_default='')
     contact_phone = models.CharField(max_length=20, blank=True, default='', db_default='')

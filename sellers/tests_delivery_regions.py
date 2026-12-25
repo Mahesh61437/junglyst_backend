@@ -1,4 +1,3 @@
-from decimal import Decimal
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
@@ -25,9 +24,6 @@ class SellerProfileRegionModelTests(TestCase):
 
     def test_new_profile_ships_all_over_india(self):
         self.assertEqual(self.profile.service_regions, [REGION_SOUTH, REGION_NORTH, REGION_NORTH_EAST])
-        for region in (REGION_SOUTH, REGION_NORTH, REGION_NORTH_EAST):
-            self.assertTrue(self.profile.ships_to(region))
-            self.assertIsNone(self.profile.delivery_fee_for(region))
 
     def test_ships_to_respects_flags(self):
         self.profile.ships_to_north = False
@@ -37,14 +33,8 @@ class SellerProfileRegionModelTests(TestCase):
         self.assertTrue(self.profile.ships_to(REGION_SOUTH))
         self.assertFalse(self.profile.ships_to(REGION_NORTH))
 
-    def test_unknown_region_never_blocks_and_has_no_fee(self):
-        self.profile.ships_to_south = False
+    def test_unknown_region_never_blocks(self):
         self.assertTrue(self.profile.ships_to('mars'))
-        self.assertIsNone(self.profile.delivery_fee_for('mars'))
-
-    def test_delivery_fee_for_region(self):
-        self.profile.delivery_fee_north_east = Decimal('149.00')
-        self.assertEqual(self.profile.delivery_fee_for(REGION_NORTH_EAST), Decimal('149.00'))
 
 
 class SellerDeliveryRegionsViewTests(TestCase):
@@ -58,32 +48,14 @@ class SellerDeliveryRegionsViewTests(TestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertTrue(response.data['ships_to_south'])
-        self.assertIsNone(response.data['delivery_fee_north'])
         self.assertEqual(response.data['service_regions'], [REGION_SOUTH, REGION_NORTH, REGION_NORTH_EAST])
 
-    def test_patch_updates_regions_and_fees(self):
-        response = self.client.patch(URL, {
-            'ships_to_north': False,
-            'delivery_fee_south': '40',
-            'delivery_fee_north_east': '120',
-        }, format='json')
+    def test_patch_updates_regions(self):
+        response = self.client.patch(URL, {'ships_to_north': False}, format='json')
 
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
         self.profile.refresh_from_db()
         self.assertFalse(self.profile.ships_to_north)
-        self.assertEqual(self.profile.delivery_fee_south, Decimal('40'))
-        self.assertEqual(self.profile.delivery_fee_north_east, Decimal('120'))
-        self.assertEqual(response.data['service_regions'], [REGION_SOUTH, REGION_NORTH_EAST])
-
-    def test_patch_null_fee_clears_it(self):
-        self.profile.delivery_fee_south = Decimal('50')
-        self.profile.save()
-
-        response = self.client.patch(URL, {'delivery_fee_south': None}, format='json')
-
-        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
-        self.profile.refresh_from_db()
-        self.assertIsNone(self.profile.delivery_fee_south)
 
     def test_rejects_deselecting_every_region(self):
         response = self.client.patch(URL, {
@@ -102,11 +74,6 @@ class SellerDeliveryRegionsViewTests(TestCase):
         response = self.client.patch(URL, {'ships_to_south': False}, format='json')
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
-
-    def test_rejects_negative_and_excessive_fees(self):
-        for fee in ('-1', '999999', 'abc', '49.50'):
-            response = self.client.patch(URL, {'delivery_fee_north': fee}, format='json')
-            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, fee)
 
     def test_buyer_cannot_access(self):
         buyer = User.objects.create_user(email='buyer@test.com', username='buyer', password='Pass@12345', role='collector')
@@ -163,7 +130,7 @@ class SellerExcludedStatesTests(TestCase):
     def test_omitting_excluded_states_keeps_them(self):
         SellerExcludedState.objects.create(seller=self.profile, state_code='KL')
 
-        self.client.patch(URL, {'delivery_fee_south': 30}, format='json')
+        self.client.patch(URL, {'ships_to_north_east': True}, format='json')
 
         self.assertEqual(self.profile.excluded_state_codes, ['KL'])
 
@@ -244,11 +211,6 @@ class DeliveryRegionsValidationEdgeTests(TestCase):
         }, format='json')
 
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
-
-    def test_fee_boundaries(self):
-        for fee, expected in (('0', 200), ('5000', 200), ('5001', 400), ('0.5', 400)):
-            response = self.client.patch(URL, {'delivery_fee_south': fee}, format='json')
-            self.assertEqual(response.status_code, expected, (fee, response.data))
 
     def test_excluded_states_must_be_a_list(self):
         response = self.client.patch(URL, {'excluded_states': 'KL'}, format='json')

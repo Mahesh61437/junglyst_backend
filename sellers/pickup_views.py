@@ -1,3 +1,4 @@
+import re
 import uuid
 from urllib.parse import urlsplit
 
@@ -20,6 +21,7 @@ MAP_SHORT_HOSTS = ('maps.app.goo.gl', 'maps.google.com', 'maps.google.co.in')
 MAP_PATH_HOSTS = ('goo.gl', 'google.com', 'www.google.com', 'google.co.in', 'www.google.co.in')
 REQUIRED_WHEN_ENABLED = {
     'address': 'A pick-up address is required.',
+    'pincode': 'The pick-up PIN code is required.',
     'contact_name': 'A contact name is required.',
     'contact_phone': 'A contact number is required.',
 }
@@ -59,9 +61,14 @@ class SellerPickupPointSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError('Enter an https Google Maps link.')
         return value
 
+    pincode = serializers.RegexField(
+        r'^[1-9]\d{5}$', required=False, allow_blank=True,
+        error_messages={'invalid': 'Enter a 6 digit PIN code.'},
+    )
+
     class Meta:
         model = SellerPickupPoint
-        fields = ('is_enabled', 'address', 'instructions', 'contact_name', 'contact_phone', 'map_link')
+        fields = ('is_enabled', 'address', 'pincode', 'instructions', 'contact_name', 'contact_phone', 'map_link')
 
     def validate(self, attrs):
         is_enabled = attrs.get('is_enabled', getattr(self.instance, 'is_enabled', False))
@@ -88,6 +95,12 @@ class PickupSettingsView(APIView):
         return Response(save_pickup_settings(**serializer.validated_data))
 
 
+def _suggested_pincode(profile) -> str:
+    """The PIN code written in the seller's address, else the one on their profile."""
+    address_pincodes = re.findall(r'\b[1-9]\d{5}\b', profile.pickup_address or '')
+    return address_pincodes[-1] if address_pincodes else (profile.location_pincode or '')
+
+
 def _pickup_row(profile) -> dict:
     point = getattr(profile, 'self_pickup', None)
     profile_address = ', '.join(part for part in (
@@ -98,6 +111,8 @@ def _pickup_row(profile) -> dict:
         'store_name': profile.store_name,
         'is_enabled': bool(point and point.is_enabled),
         'address': point.address if point else '',
+        'pincode': point.pincode if point else '',
+        'suggested_pincode': _suggested_pincode(profile),
         'instructions': point.instructions if point else '',
         'contact_name': point.contact_name if point else '',
         'contact_phone': point.contact_phone if point else '',

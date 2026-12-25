@@ -7,12 +7,12 @@ logger = logging.getLogger(__name__)
 from core.models import ProductVariant, Product
 from orders.models import OrderItem
 from .models import (
-    SellerProfile, AllowedSeller, SellerShippingConfig,
-    ShippingDefaultConfig, SellerBlackoutDate,
+    SellerProfile, AllowedSeller, ShippingDefaultConfig, SellerBlackoutDate,
 )
 from .serializers import (
     SellerProfileSerializer, SellerBlackoutDateSerializer, AdminSellerProfileSerializer,
     SellerDeliveryRegionsSerializer,
+    SellerShippingRatesSerializer,
 )
 from .encryption import encrypt_field, decrypt_field, mask_account
 from core.permissions import IsAdminUser as IsSuperUser
@@ -383,8 +383,10 @@ class AdminSellerProfileEditView(generics.RetrieveUpdateAPIView):
     User's commission config (seller_commission_rate, buyer_commission_rate,
     price_is_buyer_final).
     GET/PATCH /api/sellers/profiles/<id>/admin-edit/
+    Superusers only: sellers are flagged is_staff, so DRF's IsAdminUser would let
+    them edit each other's delivery fees and commission.
     """
-    permission_classes = (permissions.IsAdminUser,)
+    permission_classes = (IsSuperUser,)
     serializer_class = AdminSellerProfileSerializer
     queryset = SellerProfile.objects.select_related('user').all()
 
@@ -781,134 +783,6 @@ class BankDetailsView(generics.GenericAPIView):
         }, status=status.HTTP_200_OK)
 
 
-def _config_to_dict(cfg):
-    try:
-        store = cfg.seller.seller_profile.store_name
-    except Exception:
-        store = ''
-    return {
-        'id': cfg.id,
-        'seller_id': str(cfg.seller_id),
-        'store_name': store,
-        'item_category': cfg.item_category,
-        'tier1_max': float(cfg.tier1_max),
-        'tier1_fee': float(cfg.tier1_fee),
-        'tier2_max': float(cfg.tier2_max),
-        'tier2_fee': float(cfg.tier2_fee),
-        'show_nudge_products': cfg.show_nudge_products,
-    }
-
-
-class SellerShippingConfigListCreateView(generics.GenericAPIView):
-    """Superadmin: list all shipping configs or create/upsert one."""
-    permission_classes = [permissions.IsAdminUser]
-
-    def get(self, request):
-        configs = SellerShippingConfig.objects.select_related(
-            'seller__seller_profile'
-        ).order_by('seller__seller_profile__store_name', 'item_category')
-        return Response([_config_to_dict(c) for c in configs])
-
-    def post(self, request):
-        d = request.data
-        required = ['seller_id', 'item_category', 'tier1_max', 'tier1_fee', 'tier2_max', 'tier2_fee']
-        missing = [f for f in required if f not in d]
-        if missing:
-            return Response({'error': f'Missing fields: {missing}'}, status=400)
-        try:
-            cfg, created = SellerShippingConfig.objects.update_or_create(
-                seller_id=d['seller_id'],
-                item_category=d['item_category'],
-                defaults={
-                    'tier1_max': d['tier1_max'],
-                    'tier1_fee': d['tier1_fee'],
-                    'tier2_max': d['tier2_max'],
-                    'tier2_fee': d['tier2_fee'],
-                    'show_nudge_products': d.get('show_nudge_products', False),
-                }
-            )
-            cfg.refresh_from_db()
-            cfg.seller  # trigger select_related manually
-            return Response(_config_to_dict(cfg), status=201 if created else 200)
-        except Exception:
-            logger.exception("Failed to upsert shipping config: data=%s", request.data)
-            return Response({'error': 'Failed to save shipping config. Check server logs.'}, status=400)
-
-
-class ShippingDefaultConfigView(generics.GenericAPIView):
-    """
-    Superadmin: read or update platform-wide default shipping tier values.
-    GET  /sellers/shipping-configs/defaults/  → { light: {...}, heavy: {...} }
-    PATCH /sellers/shipping-configs/defaults/ → body: { item_category, tier1_max, tier1_fee, tier2_max, tier2_fee }
-    """
-    permission_classes = [permissions.IsAdminUser]
-
-    def _all_as_dict(self):
-        return {
-            d.item_category: {
-                'tier1_max': float(d.tier1_max),
-                'tier1_fee': float(d.tier1_fee),
-                'tier2_max': float(d.tier2_max),
-                'tier2_fee': float(d.tier2_fee),
-            }
-            for d in ShippingDefaultConfig.objects.all()
-        }
-
-    def get(self, request):
-        return Response(self._all_as_dict())
-
-    def patch(self, request):
-        category = request.data.get('item_category')
-        if category not in ('light', 'heavy'):
-            return Response({'error': "item_category must be 'light' or 'heavy'"}, status=400)
-        cfg, _ = ShippingDefaultConfig.objects.get_or_create(
-            item_category=category,
-            defaults={'tier1_max': 0, 'tier1_fee': 0, 'tier2_max': 0, 'tier2_fee': 0},
-        )
-        for field in ['tier1_max', 'tier1_fee', 'tier2_max', 'tier2_fee']:
-            if field in request.data:
-                setattr(cfg, field, request.data[field])
-        try:
-            cfg.save()
-        except Exception:
-            logger.exception("Failed to save ShippingDefaultConfig: data=%s", request.data)
-            return Response({'error': 'Failed to save default shipping config. Check server logs.'}, status=400)
-        return Response(self._all_as_dict())
-
-
-class SellerShippingConfigDetailView(generics.GenericAPIView):
-    """Superadmin: update or delete a single shipping config."""
-    permission_classes = [permissions.IsAdminUser]
-
-    def _get(self, pk):
-        try:
-            return SellerShippingConfig.objects.select_related(
-                'seller__seller_profile'
-            ).get(id=pk)
-        except SellerShippingConfig.DoesNotExist:
-            return None
-
-    def patch(self, request, pk):
-        cfg = self._get(pk)
-        if not cfg:
-            return Response({'error': 'Not found'}, status=404)
-        d = request.data
-        for field in ['tier1_max', 'tier1_fee', 'tier2_max', 'tier2_fee', 'show_nudge_products']:
-            if field in d:
-                setattr(cfg, field, d[field])
-        cfg.save()
-        return Response(_config_to_dict(cfg))
-
-    def delete(self, request, pk):
-        cfg = self._get(pk)
-        if not cfg:
-            return Response({'error': 'Not found'}, status=404)
-        cfg.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
-
-
-# ── Blackout dates (vacation / OOO) — seller self-serve ──────────────────────
-
 class SellerBlackoutListCreateView(generics.GenericAPIView):
     """
     GET  /api/sellers/blackouts/  — list current seller's upcoming blackouts
@@ -995,26 +869,28 @@ class _DeliveryRegionsBaseView(generics.GenericAPIView):
         return Response(serializer.data)
 
 
+def _own_seller_profile(user):
+    """(profile, None) for a signed-in seller, else (None, error response)."""
+    if user.role not in ('grower', 'admin'):
+        return None, Response({"error": "Access denied"}, status=403)
+    try:
+        return user.seller_profile, None
+    except SellerProfile.DoesNotExist:
+        return None, Response({"error": "Seller profile not found"}, status=404)
+
+
 class SellerDeliveryRegionsView(_DeliveryRegionsBaseView):
     """
     GET   /api/sellers/delivery-regions/  — current seller's delivery settings
     PATCH /api/sellers/delivery-regions/  — update them
         body: { ships_to_south?, ships_to_north?, ships_to_north_east?: bool,
-                delivery_fee_south?, delivery_fee_north?, delivery_fee_north_east?: number|null,
                 excluded_states?: [state codes],
                 category_regions?: [{ category_id, regions: [region codes] }] }
-    A null fee means "use the standard slab-based shipping fee" for that region.
     """
     permission_classes = (permissions.IsAuthenticated,)
 
     def _profile_or_error(self, request, **kwargs):
-        user = request.user
-        if user.role not in ('grower', 'admin'):
-            return None, Response({"error": "Access denied"}, status=403)
-        try:
-            return user.seller_profile, None
-        except SellerProfile.DoesNotExist:
-            return None, Response({"error": "Seller profile not found"}, status=404)
+        return _own_seller_profile(request.user)
 
 
 class SellerDeliveryRegionsAdminView(_DeliveryRegionsBaseView):
@@ -1030,3 +906,74 @@ class SellerDeliveryRegionsAdminView(_DeliveryRegionsBaseView):
             return SellerProfile.objects.get(pk=pk), None
         except SellerProfile.DoesNotExist:
             return None, Response({"error": "Seller profile not found"}, status=404)
+
+
+# ── Shipping prices — the seller's own, or any seller's for superadmins ──
+
+class _ShippingRatesBaseView(_DeliveryRegionsBaseView):
+    """GET the price table; PUT replaces it, PATCH changes only the areas sent. The latest save wins."""
+    serializer_class = SellerShippingRatesSerializer
+    http_method_names = ['get', 'put', 'patch', 'options']
+
+    def put(self, request, **kwargs):
+        return self._save(request, merge=False, **kwargs)
+
+    def patch(self, request, **kwargs):
+        return self._save(request, merge=True, **kwargs)
+
+    def _save(self, request, merge, **kwargs):
+        profile, error = self._profile_or_error(request, **kwargs)
+        if error:
+            return error
+        serializer = self.get_serializer(
+            profile, data=request.data, context={**self.get_serializer_context(), 'merge': merge},
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
+
+
+class SellerShippingRatesView(_ShippingRatesBaseView):
+    """
+    GET/PUT /api/sellers/shipping-rates/ — the signed-in seller's prices.
+        body: { rates: { "all" | region | state code:
+                         { light: rule, heavy: rule } } }
+        rule: { fee } or { tier1_max, tier1_fee, tier2_max, tier2_fee, show_nudge_products? }
+    """
+    permission_classes = (permissions.IsAuthenticated,)
+
+    def _profile_or_error(self, request, **kwargs):
+        return _own_seller_profile(request.user)
+
+
+class SellerShippingRatesAdminView(_ShippingRatesBaseView):
+    """GET/PUT /api/sellers/profiles/<pk>/shipping-rates/ — superadmin, any seller."""
+    permission_classes = (IsSuperUser,)
+
+    def _profile_or_error(self, request, pk=None, **kwargs):
+        try:
+            return SellerProfile.objects.get(pk=pk), None
+        except SellerProfile.DoesNotExist:
+            return None, Response({"error": "Seller profile not found"}, status=404)
+
+
+class SellerShippingRatesListView(generics.ListAPIView):
+    """GET /api/sellers/shipping-rates/all/ — every seller's prices, for the superadmin page."""
+    permission_classes = (IsSuperUser,)
+    serializer_class = SellerShippingRatesSerializer
+    pagination_class = None  # one row per seller; the page searches them client-side
+    queryset = SellerProfile.objects.order_by('store_name').prefetch_related('shipping_rates')
+
+
+class ShippingDefaultRatesView(generics.GenericAPIView):
+    """GET /api/sellers/shipping-rates/defaults/ — the platform's starting prices (edited in Django admin)."""
+    permission_classes = (IsSuperUser,)
+
+    def get(self, request):
+        rules = {}
+        for config in ShippingDefaultConfig.objects.filter(item_category__in=('light', 'heavy')):
+            rules[config.item_category] = {
+                'tier1_max': int(config.tier1_max), 'tier1_fee': int(config.tier1_fee),
+                'tier2_max': int(config.tier2_max), 'tier2_fee': int(config.tier2_fee),
+            }
+        return Response(rules)

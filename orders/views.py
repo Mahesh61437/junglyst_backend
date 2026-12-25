@@ -21,6 +21,7 @@ from shipping.serializers import ShippingAddressSerializer
 from shipping.pincode_zones import classify_pincode, transit_days_for_zone
 from sellers.delivery import blocking_category, category_rule_map
 from sellers.pickup import pickup_points_for
+from sellers.rates import item_classes, needs_area, rate_table, shipping_fee
 from shipping.regions import (
     REGION_LABELS, STATE_NAMES, pincode_matches_state, resolve_address_region, state_code_for,
 )
@@ -59,30 +60,10 @@ def _sub_order_number(master: str, index: int) -> str:
     """JNG-2026-ABCDE-A, -B, -C"""
     return f"{master}-{_LETTER[index]}"
 
-def _build_shipping_config_map(seller_ids):
-    """Fetch SellerShippingConfig rows for the given seller IDs in one query.
-    Returns dict keyed (seller_id_str, item_category) → config instance."""
-    from sellers.models import SellerShippingConfig
-    configs = SellerShippingConfig.objects.filter(seller_id__in=seller_ids)
-    return {(str(c.seller_id), c.item_category): c for c in configs}
-
-
-def _shipping_fee_for_seller(subtotal: float, config, region_fee=None) -> int:
-    """Return the seller's shipping fee for this sub-order.
-
-    A flat fee the seller set for the buyer's delivery region wins; otherwise
-    the slab config applies, and no config at all means free shipping."""
-    if region_fee is not None:
-        return int(region_fee)
-    if config is None:
-        return 0
-    return config.fee_for(subtotal)
-
-
-def _bucket_shipping_fee(bucket) -> int:
+def _bucket_shipping_fee(bucket, region, state_code) -> int:
     if bucket['pickup_point']:
         return 0
-    return _shipping_fee_for_seller(bucket['subtotal'], bucket['shipping_config'], bucket['region_fee'])
+    return shipping_fee(bucket['rates'], region, state_code, bucket['item_classes'], bucket['subtotal'])
 
 
 def _finalize_order(order, payment=None, payment_data=None):
@@ -258,17 +239,12 @@ class CheckoutView(generics.GenericAPIView):
                     'seller': item.product.seller,
                     'items': [],
                     'subtotal': 0,
-                    'has_heavy': False,
-                    'has_light': False,
+                    'item_classes': set(),
                 }
             price = float(item.variant.price) * item.quantity
             seller_buckets[sid]['items'].append(item)
             seller_buckets[sid]['subtotal'] += price
-            # Track both light and heavy items to detect hybrid carts
-            if item.variant.item_category == 'heavy':
-                seller_buckets[sid]['has_heavy'] = True
-            elif item.variant.item_category == 'light':
-                seller_buckets[sid]['has_light'] = True
+            seller_buckets[sid]['item_classes'] |= item_classes(item.variant.item_category)
 
         pickup_seller_ids = request.data.get('pickup_seller_ids') or []
         if not isinstance(pickup_seller_ids, list):
@@ -329,10 +305,11 @@ class CheckoutView(generics.GenericAPIView):
                 return Response({
                     "error": f"{store} doesn't deliver to {STATE_NAMES[delivery_state_code]}. Please remove their items to continue."
                 }, status=400)
-            bucket['region_fee'] = (
-                seller_profile.delivery_fee_for(delivery_region)
-                if seller_profile and delivery_region else None
-            )
+            bucket['rates'] = rate_table(seller_profile.shipping_rates.all()) if seller_profile else {}
+            if needs_area(bucket['rates'], delivery_region, delivery_state_code):
+                return Response({
+                    "error": "Please select a valid state in your delivery address."
+                }, status=400)
             next_ship = seller_profile.get_next_shipping_date() if seller_profile else None
             if not next_ship:
                 return Response({
@@ -368,19 +345,6 @@ class CheckoutView(generics.GenericAPIView):
             bucket['discount'] = sum((line_discounts[id(it)] for it in bucket['items']), Decimal('0'))
         seller_funded = bool(coupon_result and coupon_result.coupon.funded_by == FundedBy.SELLER)
 
-        # Resolve per-seller shipping configs in one query
-        shipping_config_map = _build_shipping_config_map(seller_buckets.keys())
-        for sid, bucket in seller_buckets.items():
-            # Determine shipping category: hybrid if both light and heavy, else heavy or light
-            if bucket['has_light'] and bucket['has_heavy']:
-                cat = 'hybrid'
-            elif bucket['has_heavy']:
-                cat = 'heavy'
-            else:
-                cat = 'light'
-            bucket['shipping_category'] = cat
-            bucket['shipping_config'] = shipping_config_map.get((sid, cat))
-
         # Self pick-up is re-checked against the address and the admin settings;
         # the client only says which sellers the buyer wants to collect from.
         pickup_seller_ids = {str(sid) for sid in pickup_seller_ids} & set(seller_buckets)
@@ -407,7 +371,7 @@ class CheckoutView(generics.GenericAPIView):
         # Slabs are read off the pre-discount subtotal so a coupon can't also
         # bump a seller into a pricier shipping tier.
         total_shipping = sum(
-            _bucket_shipping_fee(b)
+            _bucket_shipping_fee(b, delivery_region, delivery_state_code)
             for b in seller_buckets.values()
         )
         total_amount = subtotal - discount_total + total_shipping
@@ -438,7 +402,7 @@ class CheckoutView(generics.GenericAPIView):
         dispatch_deadline = now + timedelta(hours=48)
 
         for idx, (sid, bucket) in enumerate(seller_buckets.items()):
-            seller_shipping = _bucket_shipping_fee(bucket)
+            seller_shipping = _bucket_shipping_fee(bucket, delivery_region, delivery_state_code)
             pickup_point = bucket['pickup_point']
             promised_ship = bucket.get('next_shipping_date')
             # A collected order is ready on the dispatch date; there is no transit.

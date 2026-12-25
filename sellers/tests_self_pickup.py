@@ -12,7 +12,7 @@ from orders.email_utils import (
 from orders.serializers import OrderSuccessSerializer
 from orders.models import Order, SubOrder
 from orders.tasks import new_order_notification
-from sellers.models import SellerPickupPoint, SellerProfile
+from sellers.models import SellerPickupPoint, SellerProfile, SellerShippingRate
 from sellers.pickup import is_pickup_pincode, save_pickup_settings
 from shipping.models import ShippingAddress
 from shipping.tasks import create_shipment_task
@@ -29,9 +29,14 @@ def make_seller(number):
     )
     profile = SellerProfile.objects.create(
         user=user, store_name=f'Store {number}', slug=f'store-{number}',
-        shipping_days=[0, 1, 2, 3, 4, 5, 6], delivery_fee_south=Decimal('80'),
+        shipping_days=[0, 1, 2, 3, 4, 5, 6],
     )
+    set_price(profile, 80, area='south')
     return user, profile
+
+
+def set_price(profile, fee, area):
+    SellerShippingRate.objects.create(seller=profile, area=area, item_class='light', fee=fee)
 
 
 class SelfPickupTestCase(APITestCase):
@@ -48,7 +53,7 @@ class SelfPickupTestCase(APITestCase):
     def enable_pickup(self):
         save_pickup_settings(True, ['560'])
         SellerPickupPoint.objects.create(
-            seller=self.profile, is_enabled=True, address='12 Fern Road, Bengaluru',
+            seller=self.profile, is_enabled=True, address='12 Fern Road, Bengaluru', pincode='560038',
             instructions='Sat 10-4',
             contact_name='Ravi', contact_phone='9876543210',
         )
@@ -114,7 +119,7 @@ class AdminSettingsTests(SelfPickupTestCase):
         url = f'{SELLERS_URL}{self.profile.id}/'
         self.assertEqual(self.client.patch(url, {'is_enabled': True}, format='json').status_code, 400)
         response = self.client.patch(url, {
-            'is_enabled': True, 'address': '1 Lane', 'contact_name': 'Ravi', 'contact_phone': '9876543210',
+            'is_enabled': True, 'address': '1 Lane', 'pincode': '560001', 'contact_name': 'Ravi', 'contact_phone': '9876543210',
         }, format='json')
         self.assertTrue(response.data['is_enabled'])
         listed = self.client.get(SELLERS_URL).data['results']
@@ -171,6 +176,12 @@ class PickupOrderTests(SelfPickupTestCase):
         self.assertTrue(sub_order.is_pickup)
         self.assertEqual(sub_order.pickup_address, '12 Fern Road, Bengaluru')
         self.assertEqual(sub_order.promised_delivery_min, sub_order.promised_ship_date)
+
+    def test_pickup_is_free_even_with_a_state_fee(self, *_mocks):
+        set_price(self.seller.seller_profile, 250, area='KA')
+
+        self.assertEqual(self.checkout(pickup_seller_ids=[str(self.seller.id)]).status_code, 201)
+        self.assertEqual(Order.objects.get().shipping_fee, 0)
 
     def test_delivery_stays_the_default_and_is_charged(self, *_mocks):
         self.assertEqual(self.checkout().status_code, 201)
@@ -338,3 +349,35 @@ class PickupOrderTests(SelfPickupTestCase):
         self.client.patch(url, {'is_enabled': False, 'address': ''})
         sub_order.refresh_from_db()
         self.assertEqual(sub_order.pickup_address, '9 New Road')
+
+    def test_only_sellers_in_the_buyers_area_offer_pickup(self, *_mocks):
+        other_user, other_profile = make_seller(2)
+        SellerPickupPoint.objects.create(
+            seller=other_profile, is_enabled=True, address='Anna Salai, Chennai', pincode='600002',
+        )
+        save_pickup_settings(True, ['560', '600'])
+        ids = f'{self.seller.id},{other_user.id}'
+
+        for pincode, expected in (('560001', self.seller), ('600001', other_user), ('570001', None)):
+            options = self.client.get(OPTIONS_URL, {'pincode': pincode, 'seller_ids': ids}).data['options']
+            self.assertEqual(list(options), [str(expected.id)] if expected else [], pincode)
+
+    def test_mixed_cart_collects_locally_and_delivers_the_rest(self, *_mocks):
+        other_user, other_profile = make_seller(2)
+        SellerPickupPoint.objects.create(
+            seller=other_profile, is_enabled=True, address='Anna Salai, Chennai', pincode='600002',
+        )
+        category = Category.objects.get(name='Plants')
+        product = Product.objects.create(name='Moss', slug='moss', seller=other_user, description='d')
+        product.categories.add(category)
+        variant = ProductVariant.objects.create(product=product, name='Cup', base_price=200, stock=5)
+        both = [{'variant_id': str(item.id), 'quantity': 1} for item in (self.variant, variant)]
+
+        rejected = self.checkout(items=both, pickup_seller_ids=[str(other_user.id)])
+        self.assertEqual(rejected.status_code, 400)
+
+        response = self.checkout(items=both, pickup_seller_ids=[str(self.seller.id)])
+        self.assertEqual(response.status_code, 201, response.data)
+        methods = {sub.seller_id: sub.fulfilment_method for sub in SubOrder.objects.all()}
+        self.assertEqual(methods, {self.seller.id: 'pickup', other_user.id: 'delivery'})
+        self.assertEqual(Order.objects.get().pickup_coverage, 'some')
