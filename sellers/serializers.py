@@ -3,8 +3,10 @@ from django.db import transaction
 from rest_framework import serializers
 from core.models import Category
 from shipping.regions import REGION_CODES, STATE_CODES, STATE_REGIONS
+from .rates import ALL_AREAS, rate_table
 from .models import (
     SellerProfile, SellerBlackoutDate, SellerExcludedState, SellerCategoryRegion, REGION_SHIPS_FIELDS,
+    SellerShippingRate, MAX_DELIVERY_FEE,
 )
 from core.models import User
 
@@ -39,7 +41,10 @@ class SellerProfileSerializer(serializers.ModelSerializer):
     class Meta:
         model = SellerProfile
         fields = '__all__'
-        read_only_fields = ('user', 'total_sales', 'rating')
+        # Legacy price columns: shipping prices are edited through their own endpoint
+        read_only_fields = (
+            'user', 'total_sales', 'rating', 'delivery_fee_south', 'delivery_fee_north', 'delivery_fee_north_east',
+        )
 
     def get_user_name(self, obj):
         return obj.user.get_full_name() or obj.user.username
@@ -75,7 +80,6 @@ class AdminSellerProfileSerializer(SellerProfileSerializer):
         return super().update(instance, validated_data)
 
 
-MAX_REGION_DELIVERY_FEE = 5000
 
 
 MAX_CATEGORY_RULES = 200
@@ -89,12 +93,83 @@ class CategoryRegionRuleSerializer(serializers.Serializer):
     )
 
 
+MAX_SLAB_ORDER_VALUE = 1_000_000
+
+
+class ShippingRuleSerializer(serializers.Serializer):
+    """A fixed `fee`, or a price by order value. Whole rupees."""
+    fee = serializers.IntegerField(min_value=0, max_value=MAX_DELIVERY_FEE, required=False)
+    tier1_max = serializers.IntegerField(min_value=1, max_value=MAX_SLAB_ORDER_VALUE, required=False)
+    tier1_fee = serializers.IntegerField(min_value=0, max_value=MAX_DELIVERY_FEE, required=False)
+    tier2_max = serializers.IntegerField(min_value=1, max_value=MAX_SLAB_ORDER_VALUE, required=False)
+    tier2_fee = serializers.IntegerField(min_value=0, max_value=MAX_DELIVERY_FEE, required=False)
+    show_nudge_products = serializers.BooleanField(required=False)
+
+    def validate(self, attrs):
+        tiers = [field for field in SellerShippingRate.TIER_FIELDS if field in attrs]
+        if 'fee' in attrs:
+            if tiers:
+                raise serializers.ValidationError('Give either a fixed price or order values, not both.')
+            return {'fee': attrs['fee']}
+        if len(tiers) != len(SellerShippingRate.TIER_FIELDS):
+            raise serializers.ValidationError('Give a fixed price, or both order values and both prices.')
+        if attrs['tier2_max'] <= attrs['tier1_max']:
+            raise serializers.ValidationError('The second order value must be higher than the first.')
+        return attrs
+
+
+class AreaRatesSerializer(serializers.Serializer):
+    light = ShippingRuleSerializer()
+    heavy = ShippingRuleSerializer()
+
+
+class SellerShippingRatesSerializer(serializers.Serializer):
+    """
+    One seller's price table. Instance: SellerProfile. Saving replaces the table,
+    or with context `merge` only the areas sent (null removes an area), so two
+    people editing different areas don't undo each other.
+    """
+    rates = serializers.DictField(child=AreaRatesSerializer(allow_null=True))
+
+    def validate_rates(self, rates):
+        known = {code for code, _label in SellerShippingRate.AREA_CHOICES}
+        unknown = sorted(set(rates) - known)
+        if unknown:
+            raise serializers.ValidationError(f'Unknown area(s): {", ".join(unknown[:5])}.')
+        keeps_all_india = self.context.get('merge') and self.instance.shipping_rates.filter(area=ALL_AREAS).exists()
+        removes_all_india = ALL_AREAS in rates and rates[ALL_AREAS] is None
+        if removes_all_india or (ALL_AREAS not in rates and not keeps_all_india):
+            raise serializers.ValidationError('Set the All India price first.')
+        return rates
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        replaced = instance.shipping_rates.all()
+        if self.context.get('merge'):
+            replaced = replaced.filter(area__in=validated_data['rates'])
+        replaced.delete()
+        SellerShippingRate.objects.bulk_create([
+            SellerShippingRate(seller=instance, area=area, item_class=item_class, **rule)
+            for area, classes in validated_data['rates'].items() if classes
+            for item_class, rule in classes.items()
+        ])
+        return instance
+
+    def to_representation(self, instance):
+        return {
+            'id': instance.id,
+            'seller_id': str(instance.user_id),
+            'store_name': instance.store_name,
+            'rates': rate_table(instance.shipping_rates.all()),
+        }
+
+
 class SellerDeliveryRegionsSerializer(serializers.ModelSerializer):
     """
     Delivery settings for one seller (used by the seller and by superadmins):
-    regions they ship to, states inside those regions they won't deliver to,
-    per-category region restrictions, and an optional flat fee per region.
-    `excluded_states` and `category_regions` each replace the whole set on write.
+    regions they ship to, states inside those regions they won't deliver to, and
+    per-category region restrictions. `excluded_states` and `category_regions`
+    each replace the whole set on write. Prices are in SellerShippingRatesSerializer.
     """
     service_regions = serializers.ListField(read_only=True)
     excluded_states = serializers.ListField(
@@ -110,29 +185,8 @@ class SellerDeliveryRegionsSerializer(serializers.ModelSerializer):
         model = SellerProfile
         fields = (
             'ships_to_south', 'ships_to_north', 'ships_to_north_east',
-            'delivery_fee_south', 'delivery_fee_north', 'delivery_fee_north_east',
             'excluded_states', 'category_regions', 'service_regions',
         )
-        extra_kwargs = {
-            fee_field: {'min_value': 0, 'max_value': MAX_REGION_DELIVERY_FEE, 'allow_null': True, 'required': False}
-            for fee_field in ('delivery_fee_south', 'delivery_fee_north', 'delivery_fee_north_east')
-        }
-
-    def _validate_whole_rupees(self, fee):
-        # Checkout charges whole rupees (slab fees are ints too), so reject paise
-        # rather than silently truncating what the buyer was shown.
-        if fee is not None and fee != fee.to_integral_value():
-            raise serializers.ValidationError('Enter the fee in whole rupees.')
-        return fee
-
-    def validate_delivery_fee_south(self, fee):
-        return self._validate_whole_rupees(fee)
-
-    def validate_delivery_fee_north(self, fee):
-        return self._validate_whole_rupees(fee)
-
-    def validate_delivery_fee_north_east(self, fee):
-        return self._validate_whole_rupees(fee)
 
     def validate(self, attrs):
         ships_fields = ('ships_to_south', 'ships_to_north', 'ships_to_north_east')

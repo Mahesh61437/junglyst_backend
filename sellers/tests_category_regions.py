@@ -115,7 +115,7 @@ class SellerCategoryRulesApiTests(CategoryRegionFixture, TestCase):
 
     def test_omitting_category_regions_keeps_them(self):
         self._restrict(self.plants, 'south')
-        self.client.patch(SELLER_URL, {'delivery_fee_south': 30}, format='json')
+        self.client.patch(SELLER_URL, {'ships_to_north_east': True}, format='json')
         self.assertTrue(SellerCategoryRegion.objects.filter(category=self.plants).exists())
 
     def test_rejects_invalid_rules(self):

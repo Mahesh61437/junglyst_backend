@@ -11,7 +11,7 @@ from cart.models import Cart, CartItem
 from core.models import Product, ProductVariant
 from orders.models import Order, SubOrder
 from payments.models import PaymentGatewaySettings
-from sellers.models import SellerProfile, SellerShippingConfig, SellerExcludedState
+from sellers.models import SellerProfile, SellerShippingRate, SellerExcludedState
 from shipping.models import ShippingAddress
 
 User = get_user_model()
@@ -45,15 +45,27 @@ class CheckoutDeliveryRegionTests(TestCase):
         self.variant = variant = ProductVariant.objects.create(
             product=product, name='Standard', base_price=Decimal('200'), price=Decimal('250.00'), stock=10,
         )
-        # Slab config: the cart subtotal falls in tier 1 → ₹99
-        SellerShippingConfig.objects.create(
-            seller=seller, item_category='light',
-            tier1_max=Decimal('1000'), tier1_fee=Decimal('99'),
-            tier2_max=Decimal('2000'), tier2_fee=Decimal('49'),
+        # Order-value price everywhere: the cart subtotal is in the first tier → ₹99
+        SellerShippingRate.objects.create(
+            seller=self.profile, area='all', item_class='light',
+            tier1_max=1000, tier1_fee=99, tier2_max=2000, tier2_fee=49,
         )
         self.cart = Cart.objects.create(user=self.buyer)
         CartItem.objects.create(cart=self.cart, product=product, variant=variant, quantity=2)
         PaymentGatewaySettings.objects.update_or_create(pk=1, defaults={'active_gateway': 'razorpay'})
+
+    def _price(self, area, fee, item_class='light', profile=None):
+        SellerShippingRate.objects.create(
+            seller=profile or self.profile, area=area, item_class=item_class, fee=fee,
+        )
+
+    def _add_to_cart(self, name, item_category):
+        product = Product.objects.create(name=name, seller=self.profile.user, is_active=True, is_draft=False)
+        variant = ProductVariant.objects.create(
+            product=product, name='Standard', base_price=Decimal('100'), price=Decimal('150.00'), stock=5,
+            item_category=item_category,
+        )
+        CartItem.objects.create(cart=self.cart, product=product, variant=variant, quantity=1)
 
     def _checkout_to(self, address_fields):
         address = ShippingAddress.objects.create(
@@ -79,8 +91,7 @@ class CheckoutDeliveryRegionTests(TestCase):
         self.assertEqual(sub_order.shipping_fee, Decimal('99'))
 
     def test_regional_fee_overrides_slab_fee(self, *_mocks):
-        self.profile.delivery_fee_south = Decimal('40')
-        self.profile.save()
+        self._price('south', 40)
 
         response = self._checkout_to(SOUTH_ADDRESS)
 
@@ -90,10 +101,124 @@ class CheckoutDeliveryRegionTests(TestCase):
         self.assertEqual(order.total_amount, order.subtotal + Decimal('40'))
         self.assertEqual(order.sub_orders.get().seller_total, order.subtotal + Decimal('40'))
 
+    def test_state_fee_overrides_regional_fee(self, *_mocks):
+        self._price('south', 40)
+        self._price('KA', 25)
+
+        response = self._checkout_to(SOUTH_ADDRESS)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        order = Order.objects.get()
+        self.assertEqual(order.shipping_fee, Decimal('25'))
+        self.assertEqual(order.total_amount, order.subtotal + Decimal('25'))
+
+    def test_state_fee_for_another_state_is_not_applied(self, *_mocks):
+        self._price('KL', 25)
+
+        response = self._checkout_to(SOUTH_ADDRESS)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(SubOrder.objects.get().shipping_fee, Decimal('99'))
+
+    def test_unrecognised_state_cannot_dodge_state_fees(self, *_mocks):
+        self._price('KA', 500)
+
+        response = self._checkout_to(dict(state='Nowhere', pincode='560001', city='Bengaluru'))
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('valid state', response.data['error'])
+        self.assertFalse(Order.objects.exists())
+
+    def test_state_alias_and_casing_still_get_the_state_fee(self, *_mocks):
+        self._price('KA', 25)
+
+        response = self._checkout_to(dict(state=' karnataka ', pincode='560001', city='Bengaluru'))
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(SubOrder.objects.get().shipping_fee, Decimal('25'))
+
+    def test_zero_state_fee_beats_a_paid_regional_fee(self, *_mocks):
+        self._price('south', 40)
+        self._price('KA', 0)
+
+        response = self._checkout_to(SOUTH_ADDRESS)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(SubOrder.objects.get().shipping_fee, Decimal('0'))
+
+    def test_state_fee_does_not_reopen_an_excluded_state(self, *_mocks):
+        self._price('KA', 25)
+        SellerExcludedState.objects.create(seller=self.profile, state_code='KA')
+
+        response = self._checkout_to(SOUTH_ADDRESS)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertFalse(Order.objects.exists())
+
+    def test_each_seller_charges_its_own_state_fee(self, *_mocks):
+        other = User.objects.create_user(
+            email='second-seller@test.com', username='second-seller', password='Pass@12345', role='grower',
+        )
+        other_profile = SellerProfile.objects.create(user=other, store_name='Fern House', slug='fern-house')
+        product = Product.objects.create(name='Fern', seller=other, is_active=True, is_draft=False)
+        variant = ProductVariant.objects.create(
+            product=product, name='Standard', base_price=Decimal('100'), price=Decimal('150.00'), stock=5,
+        )
+        CartItem.objects.create(cart=self.cart, product=product, variant=variant, quantity=1)
+        self._price('KA', 25)
+        self._price('KA', 70, profile=other_profile)
+
+        response = self._checkout_to(SOUTH_ADDRESS)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        fees = {sub.seller.seller_profile.slug: sub.shipping_fee for sub in SubOrder.objects.all()}
+        self.assertEqual(fees, {'south-greens': Decimal('25'), 'fern-house': Decimal('70')})
+        self.assertEqual(Order.objects.get().shipping_fee, Decimal('95'))
+
+    def test_heavy_item_uses_the_heavy_price(self, *_mocks):
+        self._price('south', 40)
+        self._price('south', 150, item_class='heavy')
+        self.variant.item_category = 'heavy'
+        self.variant.save()
+
+        response = self._checkout_to(SOUTH_ADDRESS)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(SubOrder.objects.get().shipping_fee, Decimal('150'))
+
+    def test_mixed_order_pays_only_the_higher_price(self, *_mocks):
+        self._price('south', 60)
+        self._price('south', 150, item_class='heavy')
+        self._add_to_cart('Dragon Stone', 'heavy')
+
+        response = self._checkout_to(SOUTH_ADDRESS)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(SubOrder.objects.get().shipping_fee, Decimal('150'))
+
+    def test_item_marked_hybrid_pays_the_higher_price(self, *_mocks):
+        self._price('south', 60)
+        self._price('south', 150, item_class='heavy')
+        self.variant.item_category = 'hybrid'
+        self.variant.save()
+
+        response = self._checkout_to(SOUTH_ADDRESS)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(SubOrder.objects.get().shipping_fee, Decimal('150'))
+
+    def test_no_prices_means_free_delivery(self, *_mocks):
+        SellerShippingRate.objects.all().delete()
+
+        response = self._checkout_to(SOUTH_ADDRESS)
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        self.assertEqual(SubOrder.objects.get().shipping_fee, Decimal('0'))
+
     def test_regional_fee_for_other_region_is_not_applied(self, *_mocks):
         self.profile.ships_to_north_east = True
-        self.profile.delivery_fee_south = Decimal('40')
         self.profile.save()
+        self._price('south', 40)
 
         response = self._checkout_to(NORTH_EAST_ADDRESS)
 
@@ -101,8 +226,7 @@ class CheckoutDeliveryRegionTests(TestCase):
         self.assertEqual(SubOrder.objects.get().shipping_fee, Decimal('99'))
 
     def test_zero_regional_fee_means_free_delivery(self, *_mocks):
-        self.profile.delivery_fee_south = Decimal('0')
-        self.profile.save()
+        self._price('south', 0)
 
         response = self._checkout_to(SOUTH_ADDRESS)
 
@@ -225,13 +349,14 @@ class MultiSellerCheckoutRegionTests(TestCase):
         self.buyer = User.objects.create_user(email='multi@test.com', username='multi', password='Pass@12345', role='collector')
         self.client.force_authenticate(user=self.buyer)
         self.cart = Cart.objects.create(user=self.buyer)
-        self._seller('south-store', 'South Store', ships_to_north=False, delivery_fee_south=Decimal('30'))
-        self._seller('all-store', 'All Store', delivery_fee_south=Decimal('20'))
+        self._seller('south-store', 'South Store', ships_to_north=False, south_price=30)
+        self._seller('all-store', 'All Store', south_price=20)
         PaymentGatewaySettings.objects.update_or_create(pk=1, defaults={'active_gateway': 'razorpay'})
 
-    def _seller(self, slug, store_name, **profile_fields):
+    def _seller(self, slug, store_name, south_price, **profile_fields):
         seller = User.objects.create_user(email=f'{slug}@test.com', username=slug, password='Pass@12345', role='grower')
-        SellerProfile.objects.create(user=seller, store_name=store_name, slug=slug, **profile_fields)
+        profile = SellerProfile.objects.create(user=seller, store_name=store_name, slug=slug, **profile_fields)
+        SellerShippingRate.objects.create(seller=profile, area='south', item_class='light', fee=south_price)
         product = Product.objects.create(name=f'{store_name} plant', seller=seller, is_active=True, is_draft=False)
         variant = ProductVariant.objects.create(
             product=product, name='Standard', base_price=Decimal('100'), price=Decimal('110'), stock=10,

@@ -12,7 +12,7 @@ from orders.email_utils import (
 from orders.serializers import OrderSuccessSerializer
 from orders.models import Order, SubOrder
 from orders.tasks import new_order_notification
-from sellers.models import SellerPickupPoint, SellerProfile
+from sellers.models import SellerPickupPoint, SellerProfile, SellerShippingRate
 from sellers.pickup import is_pickup_pincode, save_pickup_settings
 from shipping.models import ShippingAddress
 from shipping.tasks import create_shipment_task
@@ -29,9 +29,14 @@ def make_seller(number):
     )
     profile = SellerProfile.objects.create(
         user=user, store_name=f'Store {number}', slug=f'store-{number}',
-        shipping_days=[0, 1, 2, 3, 4, 5, 6], delivery_fee_south=Decimal('80'),
+        shipping_days=[0, 1, 2, 3, 4, 5, 6],
     )
+    set_price(profile, 80, area='south')
     return user, profile
+
+
+def set_price(profile, fee, area):
+    SellerShippingRate.objects.create(seller=profile, area=area, item_class='light', fee=fee)
 
 
 class SelfPickupTestCase(APITestCase):
@@ -171,6 +176,12 @@ class PickupOrderTests(SelfPickupTestCase):
         self.assertTrue(sub_order.is_pickup)
         self.assertEqual(sub_order.pickup_address, '12 Fern Road, Bengaluru')
         self.assertEqual(sub_order.promised_delivery_min, sub_order.promised_ship_date)
+
+    def test_pickup_is_free_even_with_a_state_fee(self, *_mocks):
+        set_price(self.seller.seller_profile, 250, area='KA')
+
+        self.assertEqual(self.checkout(pickup_seller_ids=[str(self.seller.id)]).status_code, 201)
+        self.assertEqual(Order.objects.get().shipping_fee, 0)
 
     def test_delivery_stays_the_default_and_is_charged(self, *_mocks):
         self.assertEqual(self.checkout().status_code, 201)

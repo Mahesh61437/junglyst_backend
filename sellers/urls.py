@@ -7,10 +7,10 @@ from .views import (
     CheckSellerApprovalView, CheckEmailAllowedView, AllowedSellerListCreateView, AllowedSellerDestroyView,
     PlatformStatsView, FeaturedCuratorView,
     SellerPromotionView, AdminSellerProfileEditView, BankDetailsView,
-    SellerShippingConfigListCreateView, SellerShippingConfigDetailView,
-    ShippingDefaultConfigView, SellerPickupAddressView, SellerPickupOTPView,
+    
+    SellerPickupAddressView, SellerPickupOTPView,
     SellerBlackoutListCreateView, SellerBlackoutDestroyView, SellerDeliveryRegionsView,
-    SellerDeliveryRegionsAdminView,
+    SellerDeliveryRegionsAdminView, SellerShippingRatesView, SellerShippingRatesAdminView, SellerShippingRatesListView, ShippingDefaultRatesView,
 )
 
 urlpatterns = [
@@ -41,11 +41,11 @@ urlpatterns = [
     path('profiles/<int:pk>/promote/', SellerPromotionView.as_view(), name='seller_promote'),
     path('profiles/<int:pk>/admin-edit/', AdminSellerProfileEditView.as_view(), name='admin_seller_edit'),
     path('profiles/<int:pk>/delivery-regions/', SellerDeliveryRegionsAdminView.as_view(), name='admin_seller_delivery_regions'),
+    path('shipping-rates/', SellerShippingRatesView.as_view(), name='seller_shipping_rates'),
+    path('shipping-rates/defaults/', ShippingDefaultRatesView.as_view(), name='shipping_default_rates'),
+    path('shipping-rates/all/', SellerShippingRatesListView.as_view(), name='admin_shipping_rates_list'),
+    path('profiles/<int:pk>/shipping-rates/', SellerShippingRatesAdminView.as_view(), name='admin_seller_shipping_rates'),
     path('profiles/admin/allowed/', AllowedSellerListCreateView.as_view(), name='admin_allowed_list'),
     path('profiles/admin/allowed/<int:pk>/', AllowedSellerDestroyView.as_view(), name='admin_allowed_delete'),
 
-    # Superadmin: per-seller shipping fee tier management
-    path('shipping-configs/defaults/', ShippingDefaultConfigView.as_view(), name='shipping_defaults'),
-    path('shipping-configs/', SellerShippingConfigListCreateView.as_view(), name='shipping_config_list'),
-    path('shipping-configs/<int:pk>/', SellerShippingConfigDetailView.as_view(), name='shipping_config_detail'),
 ]

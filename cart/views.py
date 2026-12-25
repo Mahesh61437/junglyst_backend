@@ -23,9 +23,6 @@ def _valid_uuids(raw_values):
     return valid
 
 
-def _optional_float(value):
-    return float(value) if value is not None else None
-
 
 def _cart_with_prefetch(cart):
     """Re-fetch cart with all related data in a fixed number of queries."""
@@ -149,30 +146,29 @@ class CartViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['get'], url_path='shipping-configs')
     def shipping_configs(self, request):
-        """Return per-seller shipping tier configs for the given seller IDs.
+        """Return per-seller delivery rules and prices for the given seller IDs.
 
         Query params: seller_ids=UUID1,UUID2,...  product_ids=UUID,... (optional)
-        Response: { "seller_id": { "light": {...}, "heavy": {...},
-                    "delivery": { "service_regions": [...], "excluded_states": [...],
-                                  "region_fees": {...},
-                                  "product_regions": { "product_id": [...] } } }, ... }
+        Response: { "seller_id": { "delivery": {
+                        "service_regions": [...], "excluded_states": [...],
+                        "rates": { area: { "light": rule, "heavy": rule } },
+                        "product_regions": { "product_id": [...] } } }, ... }
         `product_regions` narrows `service_regions` for products whose category
         the seller restricted (see sellers.delivery).
         """
         from core.models import Product
         from sellers.delivery import category_rule_map, product_regions
-        from sellers.models import SellerShippingConfig, SellerProfile, REGION_FEE_FIELDS
+        from sellers.models import SellerProfile
+        from sellers.rates import rate_table
         raw = request.query_params.get('seller_ids', '')
         seller_ids = _valid_uuids(raw.split(','))[:MAX_SHIPPING_CONFIG_SELLERS]
         if not seller_ids:
             return Response({})
         product_ids = _valid_uuids(request.query_params.get('product_ids', '').split(','))[:MAX_SHIPPING_CONFIG_PRODUCTS]
 
-        configs = SellerShippingConfig.objects.filter(seller_id__in=seller_ids)
         profiles = SellerProfile.objects.filter(user_id__in=seller_ids).only(
             'user_id', 'ships_to_south', 'ships_to_north', 'ships_to_north_east',
-            *REGION_FEE_FIELDS.values(),
-        ).prefetch_related('excluded_states')
+        ).prefetch_related('excluded_states', 'shipping_rates')
         rule_map = category_rule_map(seller_ids)
         products = (
             Product.objects.filter(id__in=product_ids, seller_id__in=seller_ids).prefetch_related('categories')
@@ -185,25 +181,13 @@ class CartViewSet(viewsets.ModelViewSet):
             result.setdefault(seller_id, {})['delivery'] = {
                 'service_regions': store_regions,
                 'excluded_states': profile.excluded_state_codes,
-                'region_fees': {
-                    region: _optional_float(profile.delivery_fee_for(region))
-                    for region in REGION_FEE_FIELDS
-                },
+                'rates': rate_table(profile.shipping_rates.all()),
                 'product_regions': {
                     str(product.id): product_regions(
                         store_regions, seller_id, [c.id for c in product.categories.all()], rule_map,
                     )
                     for product in products if str(product.seller_id) == seller_id
                 },
-            }
-        for cfg in configs:
-            sid = str(cfg.seller_id)
-            result.setdefault(sid, {})[cfg.item_category] = {
-                'tier1_max': float(cfg.tier1_max),
-                'tier1_fee': float(cfg.tier1_fee),
-                'tier2_max': float(cfg.tier2_max),
-                'tier2_fee': float(cfg.tier2_fee),
-                'show_nudge_products': cfg.show_nudge_products,
             }
         return Response(result)
 

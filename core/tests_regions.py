@@ -5,7 +5,7 @@ from django.core.cache import cache
 from django.test import TestCase
 from rest_framework.test import APIClient
 
-from sellers.models import SellerProfile, SellerExcludedState
+from sellers.models import SellerProfile, SellerExcludedState, SellerShippingRate
 from shipping.regions import REGION_NORTH, REGION_NORTH_EAST, REGION_SOUTH
 from .models import Product, ProductVariant
 
@@ -137,17 +137,19 @@ class CartShippingConfigRegionTests(TestCase):
     def setUp(self):
         self.client = APIClient()
         self.seller, _ = _seller_with_product('fee-seller', ships_to_north_east=False)
-        SellerProfile.objects.filter(user=self.seller).update(delivery_fee_south=Decimal('45.00'))
+        SellerShippingRate.objects.create(
+            seller=self.seller.seller_profile, area=REGION_SOUTH, item_class='light', fee=45,
+        )
         SellerExcludedState.objects.create(seller=self.seller.seller_profile, state_code='KL')
 
-    def test_includes_service_regions_and_region_fees(self):
+    def test_includes_service_regions_and_prices(self):
         response = self.client.get('/api/cart/shipping-configs/', {'seller_ids': str(self.seller.id)})
 
         self.assertEqual(response.status_code, 200)
         delivery = response.data[str(self.seller.id)]['delivery']
         self.assertEqual(delivery['service_regions'], [REGION_SOUTH, REGION_NORTH])
         self.assertEqual(delivery['excluded_states'], ['KL'])
-        self.assertEqual(delivery['region_fees'], {REGION_SOUTH: 45.0, REGION_NORTH: None, REGION_NORTH_EAST: None})
+        self.assertEqual(delivery['rates'], {REGION_SOUTH: {'light': {'fee': 45}}})
 
     def test_ignores_malformed_seller_ids(self):
         response = self.client.get('/api/cart/shipping-configs/', {'seller_ids': f'not-a-uuid,{self.seller.id}'})

@@ -1,35 +1,8 @@
 from django.contrib import admin
-from django import forms
 from .models import (
-    SellerProfile, AllowedSeller, SellerShippingConfig,
-    ShippingDefaultConfig, SellerBlackoutDate, SellerExcludedState, SellerCategoryRegion,
+    SellerProfile, AllowedSeller, SellerBlackoutDate, SellerExcludedState, SellerCategoryRegion,
+    SellerShippingRate, ShippingDefaultConfig,
 )
-
-
-# ── Custom Forms ────────────────────────────────────────────────────────────
-
-class SellerShippingConfigForm(forms.ModelForm):
-    """Custom form to ensure all shipping tier choices are visible."""
-    item_category = forms.ChoiceField(
-        choices=SellerShippingConfig.ITEM_CATEGORY,
-        help_text='Select shipping category: Light (plants/moss), Heavy (rocks/substrate), or Hybrid (mixed items)'
-    )
-    
-    class Meta:
-        model = SellerShippingConfig
-        fields = ('seller', 'item_category', 'tier1_max', 'tier1_fee', 'tier2_max', 'tier2_fee', 'show_nudge_products')
-
-
-class ShippingDefaultConfigForm(forms.ModelForm):
-    """Custom form to ensure all shipping tier choices are visible."""
-    item_category = forms.ChoiceField(
-        choices=ShippingDefaultConfig.ITEM_CATEGORY,
-        help_text='Select default shipping category: Light, Heavy, or Hybrid (Light + Heavy)'
-    )
-    
-    class Meta:
-        model = ShippingDefaultConfig
-        fields = ('item_category', 'tier1_max', 'tier1_fee', 'tier2_max', 'tier2_fee')
 
 
 @admin.register(SellerBlackoutDate)
@@ -59,6 +32,12 @@ class SellerExcludedStateInline(admin.TabularInline):
     verbose_name_plural = 'States not delivered to (inside enabled regions)'
 
 
+class SellerShippingRateInline(admin.TabularInline):
+    model = SellerShippingRate
+    extra = 0
+    verbose_name_plural = 'Shipping prices (All India first; add a region or state only where it differs)'
+
+
 @admin.register(AllowedSeller)
 class AllowedSellerAdmin(admin.ModelAdmin):
     list_display = ('email', 'phone', 'is_active', 'created_at')
@@ -68,7 +47,6 @@ class AllowedSellerAdmin(admin.ModelAdmin):
 
 @admin.register(ShippingDefaultConfig)
 class ShippingDefaultConfigAdmin(admin.ModelAdmin):
-    form = ShippingDefaultConfigForm
     list_display = ('item_category', 'tier1_max', 'tier1_fee', 'tier2_max', 'tier2_fee')
     ordering = ('item_category',)
     fieldsets = (
@@ -90,38 +68,6 @@ class ShippingDefaultConfigAdmin(admin.ModelAdmin):
     )
 
 
-@admin.register(SellerShippingConfig)
-class SellerShippingConfigAdmin(admin.ModelAdmin):
-    form = SellerShippingConfigForm
-    list_display = ('__str__', 'item_category', 'tier1_max', 'tier1_fee', 'tier2_max', 'tier2_fee', 'show_nudge_products')
-    list_filter = ('item_category', 'show_nudge_products')
-    search_fields = ('seller__seller_profile__store_name', 'seller__email')
-    ordering = ('seller__seller_profile__store_name', 'item_category')
-    
-    fieldsets = (
-        ('Seller & Category', {
-            'fields': ('seller', 'item_category'),
-            'description': 'Select seller and shipping category. Hybrid applies when cart has both light and heavy items.'
-        }),
-        ('Tier 1 (Low Orders)', {
-            'fields': ('tier1_max', 'tier1_fee'),
-            'description': 'Subtotal below tier1_max will use tier1_fee'
-        }),
-        ('Tier 2 (Medium Orders)', {
-            'fields': ('tier2_max', 'tier2_fee'),
-            'description': 'Subtotal between tier1_max and tier2_max will use tier2_fee'
-        }),
-        ('Tier 3 (High Orders)', {
-            'fields': (),
-            'description': 'Subtotal above tier2_max → Free shipping'
-        }),
-        ('Options', {
-            'fields': ('show_nudge_products',),
-            'description': 'Show this seller\'s products in cart nudge to help buyers reach free shipping'
-        }),
-    )
-
-
 @admin.register(SellerProfile)
 class SellerProfileAdmin(admin.ModelAdmin):
     list_display = ('store_name', 'user', 'is_active', 'is_featured', 'identity_verified', 'total_sales', 'rating')
@@ -130,7 +76,7 @@ class SellerProfileAdmin(admin.ModelAdmin):
     prepopulated_fields = {'slug': ('store_name',)}
     list_editable = ('is_featured', 'identity_verified', 'is_active')
     ordering = ('sort_order', '-created_at')
-    inlines = [SellerBlackoutInline, SellerExcludedStateInline, SellerCategoryRegionInline]
+    inlines = [SellerBlackoutInline, SellerExcludedStateInline, SellerShippingRateInline, SellerCategoryRegionInline]
 
     fieldsets = (
         ('Basic Information', {
@@ -149,10 +95,9 @@ class SellerProfileAdmin(admin.ModelAdmin):
         ('Delivery Regions', {
             'fields': (
                 ('ships_to_south', 'ships_to_north', 'ships_to_north_east'),
-                ('delivery_fee_south', 'delivery_fee_north', 'delivery_fee_north_east'),
             ),
-            'description': 'Regions this seller ships to (all three = all over India). A regional delivery fee, '
-                           'when set, replaces the slab-based shipping fee for buyers in that region.',
+            'description': 'Regions this seller ships to (all three = all over India). Prices are under '
+                           'Shipping prices below.',
         }),
         ('Operations', {
             'fields': ('location_city', 'location_pincode', 'gst_number', 'gst_document_url')
